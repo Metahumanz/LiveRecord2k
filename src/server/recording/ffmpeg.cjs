@@ -2045,8 +2045,12 @@ function estimateMp4IndexReserveBytes(durationSec, fps = 60) {
 function createMergeKeyframeHeaderArgs(codec) {
   // Native Jetson marks intra pictures as seek points even when they are not
   // IDRs. concat's automatic H.264 BSF only repeats headers at IDRs. Embed the
-  // current segment's SPS/PPS at every marked keyframe before concatenation;
+  // current segment's parameter sets at every marked keyframe before concatenation;
   // doing this after concat would repeat only the first segment's headers.
+  // HEVC concat does not auto-convert each input like H.264 does. Mixed
+  // NVENC and recorded HEVC otherwise inherit the first segment's hvcC and
+  // decode later pictures with the wrong VPS/SPS/PPS (duplicate POC/RPS).
+  if (isHevcCodec(codec)) return ['-bsf:v', 'hevc_mp4toannexb,dump_extra=freq=keyframe'];
   return /h264|avc/i.test(codec || '') ? ['-bsf:v', 'h264_mp4toannexb,dump_extra=freq=keyframe'] : [];
 }
 
