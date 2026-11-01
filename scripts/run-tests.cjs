@@ -40,6 +40,7 @@ const GROUPS = {
     'auth.test.cjs',
     'av-clock-regression.test.cjs',
     'avatar-capture.test.cjs',
+    'bili-network-retry.test.cjs',
     'client-code-splitting.test.cjs',
     'manual-merge-ui.test.cjs',
     'merge-sidecar-progress.test.cjs',

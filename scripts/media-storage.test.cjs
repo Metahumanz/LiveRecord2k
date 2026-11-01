@@ -6,6 +6,21 @@ const test = require('node:test');
 const { assertDiskSpace, selectSceneMediaWorkspace, selectMergeMediaWorkspace, atomicReplaceFile, planLocalSceneChunk } = require('../src/server/recording/media-safety.cjs');
 const GiB = 1024 ** 3;
 
+test('concurrent publications to one sidecar are serialized and failures do not poison later writes', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-publish-race-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const output = path.join(root, 'avatars.json');
+  await fs.writeFile(output, 'original');
+  const files = Array.from({ length: 12 }, (_, i) => path.join(root, `temp-${i}`));
+  await Promise.all(files.map((file, i) => fs.writeFile(file, `complete-${i}`)));
+  const failed = atomicReplaceFile(path.join(root, 'missing'), output);
+  const writes = files.map(file => atomicReplaceFile(file, output));
+  await assert.rejects(failed, { code: 'ENOENT' });
+  await Promise.all(writes);
+  assert.equal(await fs.readFile(output, 'utf8'), 'complete-11');
+  assert.deepEqual(await fs.readdir(root), ['avatars.json']);
+});
+
 test('native chunks shrink to local capacity without consuming the disk reserve', async t => {
   const { cache } = await volumes(t, 3 * GiB);
   const seconds = await planLocalSceneChunk(cache, 1800, 25_000_000);

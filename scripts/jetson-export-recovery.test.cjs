@@ -119,6 +119,36 @@ test('captured native helper stops after stdout progress stalls', async () => {
   assert.match(result.stdout, /progress/);
 });
 
+test('missing earlier windows are rebuilt and a verified later window is reused in timeline order', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-sparse-checkpoint-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const cleanPath = path.join(dir, 'source.mp4'); await fs.writeFile(cleanPath, Buffer.alloc(2048));
+  const opts = { ...options(dir), cleanPath, finalOutputPath: path.join(dir, 'final.mp4'), duration: 40, nativeChunkSeconds: 10 };
+  const calls = [];
+  let fail = true;
+  const make = () => {
+    const app = service(); app.lastExportDiagnosticPath = path.join(dir, 'config', 'last-export-diagnostic.json');
+    app.runJetsonCudaSceneGraphTranscode = async input => {
+      const start = input.nativeDecode.startTime; calls.push(start);
+      if (start === 30 && fail) throw new Error('stop before final window');
+      await fs.writeFile(input.nativeVideoOutputPath, Buffer.alloc(2048, start + 1));
+      return { nativeMetrics: { ptsBridge: { ok: true, sourceToSceneFrames: 600,
+        sceneToEncodeFrames: 600, sourceToEncodeFrames: 600 }, outputStorageVerified: true } };
+    };
+    return app;
+  };
+  let recovery;
+  await assert.rejects(make().runChunkedJetsonSceneGraphExport(opts), error => { recovery = error.sceneChunkRecovery; return recovery.chunkCount === 3; });
+  const saved = JSON.parse(await fs.readFile(recovery.manifestPath, 'utf8'));
+  await fs.rm(saved.chunks[0].path); await fs.rm(saved.chunks[1].path); fail = false;
+  const result = await make().runChunkedJetsonSceneGraphExport(opts);
+  assert.deepEqual(calls, [0, 10, 20, 30, 0, 10, 30]);
+  assert.equal(result.checkpoint.chunks.length, 4);
+  assert.equal(result.checkpoint.chunks[2].path, saved.chunks[2].path);
+  assert.equal((await fs.readFile(saved.chunks[2].path))[0], 21);
+  await result.checkpoint.discard();
+});
+
 test('native preflight retains a fatal signal even when stderr contains only normal driver chatter', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-preflight-signal-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -252,6 +282,52 @@ test('short CPU repair output is rejected before the full audio mux', async t =>
   };
   await assert.rejects(app.runChunkedJetsonSceneGraphExport({ ...options(dir), duration: 20 }),
     /局部修复分段 1 时长验收失败：视频 10\.000s，目标 20\.000s/);
+});
+
+test('native SIGSEGV narrows only the unfinished window and repairs only its failing 20s range', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-native-segv-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const app = service(), calls = [], repairs = [];
+  app.runJetsonCudaSceneGraphTranscode = async opts => {
+    const start = opts.nativeDecode.startTime, duration = opts.nativeDecode.duration;
+    calls.push([start, duration]);
+    if (start === 60 && duration === 60 || start === 80) {
+      opts.onProgress(8);
+      throw Object.assign(new Error('driver crash'), { nativeFailure: { signal: 'SIGSEGV', exitCode: null } });
+    }
+    await fs.writeFile(opts.nativeVideoOutputPath, Buffer.alloc(2048));
+    return { nativeMetrics: { ptsBridge: { ok: true, sourceToSceneFrames: 100, sceneToEncodeFrames: 100, sourceToEncodeFrames: 100 } } };
+  };
+  app.runJetsonGstreamerTranscode = async opts => {
+    repairs.push(opts.decoder.value);
+    await fs.writeFile(opts.createMuxArgs().at(-1), Buffer.alloc(2048));
+  };
+  await app.runChunkedJetsonSceneGraphExport({ ...options(dir), duration: 125, nativeChunkSeconds: 60 });
+  assert.deepEqual(calls, [[0, 60], [60, 60], [60, 20], [80, 20], [100, 20], [120, 5]]);
+  assert.deepEqual(repairs, ['software']);
+});
+
+test('SIGKILL remains fatal rather than repeatedly allocating native repair processes', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-native-killed-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const app = service();
+  app.runJetsonCudaSceneGraphTranscode = async opts => {
+    opts.onProgress(8);
+    throw Object.assign(new Error('killed'), { nativeFailure: { signal: 'SIGKILL' } });
+  };
+  app.runJetsonGstreamerTranscode = async () => assert.fail('must not repair a killed process');
+  await assert.rejects(app.runChunkedJetsonSceneGraphExport(options(dir)), { code: 'BR2K_NATIVE_RUNTIME_FAILED_AFTER_COMMIT' });
+});
+
+test('native failure message retains exit signal instead of only ordinary Argus driver chatter', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-native-cause-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  capturedRun = async () => ({ status: null, signal: 'SIGSEGV', stdout: '', stderr: 'Argus warning '.repeat(100) });
+  await assert.rejects(service().runJetsonCudaSceneGraphTranscode({
+    ...options(dir), encodedVideoPath: path.join(dir, 'video.mkv'),
+    nativeDecode: { decoderPath: '/fake/helper', sourceCodec: 'h264', sourceFrameRate: '60/1', duration: 65 },
+    createRawArgs: () => [], createMuxArgs: () => []
+  }), error => { assert.match(error.message, /SIGSEGV/); return true; });
 });
 
 test('native run reuses the source frame clock and does not generate unused CPU filters', async t => {
