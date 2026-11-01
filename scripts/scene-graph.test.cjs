@@ -6,6 +6,36 @@ const test = require('node:test');
 const { spawn } = require('node:child_process');
 const ffmpegPath = require('ffmpeg-static');
 
+test('side-stream cards share primitives across queue motion without changing the ASS timeline', () => {
+  const { LayoutEngine } = require('../src/server/danmaku/layout-engine.cjs');
+  const events = Array.from({ length: 60 }, (_, i) => ({ type: 'danmaku', time: i * 0.11,
+    uid: i + 1, user: `user-${i}`, text: `queue-message-${String(i).padStart(3, '0')}` }));
+  const options = { stylePreset: 'h5-card', overlayMode: 'danmaku-gift', danmakuArea: 'quarter',
+    videoInfo: { width: 640, height: 360, fps: 60 } };
+  const layout = new LayoutEngine(options).layout(events);
+  const graph = buildSceneGraph(events, options);
+  assert.ok(graph.objects.length < events.length * 8, `unexpected primitive duplication: ${graph.objects.length}`);
+  let checked = 0;
+  for (const entry of layout.entries.filter(e => e.kind === 'legacy-side')) {
+    const body = graph.objects.filter(o => o.type === 'Text' && o.props.text === entry.event.text);
+    assert.equal(body.length, 1);
+    const object = body[0], first = entry.segments[0];
+    const offsetX = object.frame.x - first.x1, offsetY = object.frame.y - first.y1;
+    for (const segment of entry.segments) {
+      if (segment.end - segment.start < 0.001) continue;
+      const at = (segment.start + segment.end) / 2, state = evaluateSceneObject(object, at);
+      assert.ok(Math.abs(state.x - ((segment.x1 + segment.x2) / 2 + offsetX)) < 0.03);
+      assert.ok(Math.abs(state.y - ((segment.y1 + segment.y2) / 2 + offsetY)) < 0.03);
+      const clipped = clipSceneGraph(graph, at - 0.01, at + 0.02, { shiftTime: true });
+      const copied = clipped.objects.find(o => o.id === object.id);
+      const clippedState = evaluateSceneObject(copied, 0.01);
+      assert.ok(Math.abs(clippedState.y - state.y) < 0.03);
+      checked++;
+    }
+  }
+  assert.ok(checked > events.length * 2);
+});
+
 const {
   SCENE_OBJECT_TYPES,
   SCENE_ANIMATION_TYPES,

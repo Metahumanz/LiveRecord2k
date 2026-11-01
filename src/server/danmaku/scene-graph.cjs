@@ -199,6 +199,7 @@ function legacyAssColor(value, fallback) {
 }
 
 function legacySegmentAnimations(segment, offsetX, offsetY) {
+  if (segment.motionSegments) return segment.motionSegments.flatMap(part => legacySegmentAnimations(part, offsetX, offsetY));
   const x = number(offsetX);
   const y = number(offsetY);
   if (Math.abs(number(segment.x1) - number(segment.x2)) < 0.001 && Math.abs(number(segment.y1) - number(segment.y2)) < 0.001) {
@@ -422,7 +423,20 @@ function addLegacySideInteraction(graph, prefix, event, style, segment, avatarAs
 function addLegacySideEntry(graph, entry, style, avatarAssets, clip) {
   const firstObjectIndex = graph.objects.length;
   const segments = Array.isArray(entry.segments) ? entry.segments : [];
-  segments.forEach((segment, index) => {
+  // One card keeps its textures while the queue moves it. Previously every
+  // stationary/reflow interval duplicated every primitive and emoji node.
+  // Retain all motion keyframes, splitting only when the event version or
+  // visibility interval changes (e.g. a gift counter update).
+  const groups = [];
+  for (const part of segments) {
+    if (number(part.end) - number(part.start) < 0.001) continue;
+    const previous = groups.at(-1);
+    if (previous && previous.event === part.event && Math.abs(previous.end - part.start) < 0.0001) {
+      previous.end = part.end;
+      previous.motionSegments.push(part);
+    } else groups.push({ ...part, motionSegments: [part] });
+  }
+  groups.forEach((segment, index) => {
     if (number(segment.end) - number(segment.start) < 0.001) return;
     const event = segment.event || entry.event || {};
     const prefix = stableId('legacy', entry.id + '|' + index + '|' + number(segment.start));

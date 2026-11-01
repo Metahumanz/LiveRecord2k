@@ -37,6 +37,19 @@ test('B-frame packet tail offsets do not force a healthy four-hour matching segm
   assert.equal(canReuseMergeSegment(media, video, recorded, { requiresPostMergeVerification: true }, 'h264_nvv4l2'), false);
 });
 
+test('timestamped copy can preserve a verified late video start without accepting drift or unknown boundaries', () => {
+  const lead = { ...timing, firstVideoPts: 1.003, firstAudioPts: 0, avStartDeltaSec: -1.003,
+    videoPresentationDurationSec: 13251.452625, audioDurationSec: 13251.4345 };
+  const advisory = { known: true, requiresPostMergeVerification: true };
+  assert.equal(canReuseMergeSegment(media, video, lead, advisory, 'h264_nvv4l2'), false);
+  assert.equal(canReuseMergeSegment(media, video, lead, advisory, 'h264_nvv4l2', { preserveTimestampedLead: true }), true);
+  for (const patch of [{ firstVideoPts: undefined }, { firstAudioPts: undefined }, { audioDurationSec: 13252 },
+    { videoDtsMonotonic: false }, { corruptPacketCount: 1 }]) {
+    assert.equal(canReuseMergeSegment(media, video, { ...lead, ...patch }, advisory, 'h264_nvv4l2', { preserveTimestampedLead: true }), false);
+  }
+  assert.equal(canReuseMergeSegment(media, video, lead, { ...advisory, requiresNormalization: true }, 'h264_nvv4l2', { preserveTimestampedLead: true }), false);
+});
+
 test('GPU scaling preserves aspect ratio and rejects HDR and unsupported bit depth', () => {
   assert(canScaleMergeOnGpu({ ...video, width: 1920, height: 1080 }, video));
   for (const patch of [{ width: 1080, height: 1920 }, { hdr: true }, { bitDepth: 10 }, { width: 0 }])

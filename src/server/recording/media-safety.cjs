@@ -11,8 +11,18 @@ const { Transform, Writable } = require('node:stream');
 const DISK_WARNING_BYTES = 10 * 1024 * 1024 * 1024;
 const DISK_HARD_MIN_BYTES = 2 * 1024 * 1024 * 1024;
 const PUBLISH_BUFFER_BYTES = 1024 * 1024;
+const publications = new Map();
 
-async function atomicReplaceFile(temporaryPath, outputPath, options = {}) {
+function atomicReplaceFile(temporaryPath, outputPath, options = {}) {
+  const resolved = path.resolve(outputPath);
+  const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const previous = publications.get(key) || Promise.resolve();
+  const operation = previous.catch(() => {}).then(() => replaceFileNow(temporaryPath, resolved, options));
+  publications.set(key, operation);
+  return operation.finally(() => { if (publications.get(key) === operation) publications.delete(key); });
+}
+
+async function replaceFileNow(temporaryPath, outputPath, options = {}) {
   const resolvedTemporary = path.resolve(temporaryPath);
   const resolvedOutput = path.resolve(outputPath);
   if (resolvedTemporary === resolvedOutput) throw new Error('临时输出不能与最终输出相同。');

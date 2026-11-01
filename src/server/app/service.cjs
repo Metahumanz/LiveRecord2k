@@ -4839,20 +4839,36 @@ try {
   }
 
   async fetchBiliJson(url) {
-    const { response, text } = await fetchWithTimeout(
-      url,
-      {
-        headers: {
-          Accept: 'application/json, text/plain, */*',
-          Referer: 'https://live.bilibili.com/',
-          'User-Agent': USER_AGENT,
-          Cookie: sanitizeHeaderValue(this.settings.cookie)
+    let fetched;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        fetched = await fetchWithTimeout(
+          url,
+          {
+            headers: {
+              Accept: 'application/json, text/plain, */*',
+              Referer: 'https://live.bilibili.com/',
+              'User-Agent': USER_AGENT,
+              Cookie: sanitizeHeaderValue(this.settings.cookie)
+            }
+          },
+          15000,
+          'B站接口请求',
+          async (response) => ({ response, text: await response.text() })
+        );
+        break;
+      } catch (error) {
+        const transient = error?.code === 'FETCH_TIMEOUT' || error?.message === 'fetch failed';
+        if (attempt === 0 && transient) {
+          await new Promise(resolve => setTimeout(resolve, 300));
+          continue;
         }
-      },
-      15000,
-      'B站接口请求',
-      async (response) => ({ response, text: await response.text() })
-    );
+        const causes = [error?.cause, ...(error?.cause?.errors || [])].map(cause => cause?.code).filter(Boolean);
+        if (causes.length) error.message += `（${[...new Set(causes)].join('、')}）`;
+        throw error;
+      }
+    }
+    const { response, text } = fetched;
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}: ${text.slice(0, 120)}`);
     }
@@ -5974,7 +5990,7 @@ try {
     const capture = this.ensureAvatarCaptureState(session);
     const operation = capture.manifestWriteChain.then(async () => {
       const manifestPath = capture.manifestPath;
-      const temporaryPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
+      const temporaryPath = `${manifestPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
       await fsp.mkdir(path.dirname(manifestPath), { recursive: true, mode: 0o770 });
       await fsp.writeFile(
         temporaryPath,
@@ -8618,7 +8634,7 @@ try {
         const normalizedDurations = [];
         const reusedSegments = [];
         const reusePlan = segments.map((_, index) => canReuseMergeSegment(segmentMediaInfos[index], targetVideoInfo,
-          segmentTimelineInfos[index], timingAssessments[index], videoCodec));
+          segmentTimelineInfos[index], timingAssessments[index], videoCodec, { preserveTimestampedLead: true }));
         const remainingNormalizeSec = Array(segments.length + 1).fill(0);
         for (let index = segments.length - 1; index >= 0; index--) {
           remainingNormalizeSec[index] = remainingNormalizeSec[index + 1] + (reusePlan[index] ? 0 :
@@ -8637,6 +8653,9 @@ try {
             segments[index + 1]
           );
           if (reusePlan[index]) {
+            if (Math.abs(Number(segmentTimelineInfos[index].avStartDeltaSec) || 0) > 0.08) {
+              this.log('info', `${roomLabel(room)} 无损复用分段 ${index + 1}/${segments.length}：保留源视频起始间隔 ${Math.abs(segmentTimelineInfos[index].avStartDeltaSec).toFixed(3)} 秒，使用带时间戳 MKV，完成后复验音画时钟。`);
+            }
             // Concat demuxing requires the same stream time base. MP4's
             // video clock cannot be mixed directly with normalized Matroska.
             const copiedPath = path.join(normalizeTempDir, `${String(index + 1).padStart(3, '0')}.copy.mkv`);
@@ -8841,7 +8860,9 @@ try {
             await runNormalizeAttempt({
               ...(preferredDecoder.kind === 'hardware'
                 ? { stageLabel: `${baseStageLabel}（${preferredDecoder.label} 硬件解码）` } : {}),
-              decoderThreads: preferredDecoder.kind === 'hardware' ? 1 : 2
+              decoderThreads: isJetsonGstreamerCodec(videoCodec) && segmentMediaInfos[index].streamHeaders?.parameterSetsStable === false
+                ? Math.min(8, Math.max(2, os.availableParallelism?.() || 2))
+                : preferredDecoder.kind === 'hardware' ? 1 : 2
             });
           } catch (error) {
             if (isStopped()) throw error;
@@ -9337,7 +9358,7 @@ try {
     } catch (error) {
       const preempted = this.mergePreemptRequests.has(mergeKey);
       const cancelled = this.mergeCancelRequests.has(mergeKey) && !preempted;
-      const memoryPressure = !cancelled && isFfmpegMemoryPressureError(error);
+      const memoryPressure = !cancelled && !preempted && isFfmpegMemoryPressureError(error);
       const failureMessage = memoryPressure
         ? `合并 FFmpeg 疑似因内存不足而中止（请检查系统内存/事件日志）：${String(error.message).slice(-900)}`
         : `合并失败：${String(error.message).slice(-900)}`;
@@ -12565,7 +12586,10 @@ try {
     const reason = await checkRecoveryFiles(recovery);
     if (reason) throw businessError('SCENE_MUX_RECOVERY_UNAVAILABLE', reason, 409);
     const sceneDir = path.dirname(recovery.concatPath);
-    const mediaDir = path.dirname(recovery.chunkPaths[0]);
+    const mediaDir = path.dirname(recovery.outputPath);
+    const checkpointRoot = path.join(path.dirname(this.lastExportDiagnosticPath), 'export-chunks');
+    const isChunkDirectory = directory => directory === mediaDir ||
+      (path.dirname(directory) === checkpointRoot && /^[a-f0-9]{64}$/.test(path.basename(directory)));
     if (path.basename(recovery.concatPath) !== 'scene-chunks.ffconcat' ||
         !path.basename(sceneDir).startsWith('br2k-export-scene-') ||
         !isPathInsideDirectory(sceneDir, os.tmpdir()) ||
@@ -12573,8 +12597,9 @@ try {
           !this.isPathInRecordingLibrary(mediaDir))) ||
         path.dirname(recovery.outputPath) !== mediaDir ||
         path.basename(recovery.outputPath) !== `completed.${recovery.outputContainer}` ||
-        !recovery.chunkPaths.every((file, index) => path.dirname(file) === mediaDir &&
-          path.basename(file) === `scene-chunk-${String(index).padStart(4, '0')}.mkv`)) {
+        new Set(recovery.chunkPaths).size !== recovery.chunkPaths.length ||
+        !recovery.chunkPaths.every(file => isChunkDirectory(path.dirname(file)) &&
+          /^scene-chunk-\d+\.mkv$/.test(path.basename(file)))) {
       throw new Error('封装恢复清单中的工作文件路径不符合导出布局。');
     }
     if (await isExistingFile(recovery.finalOutputPath)) {
@@ -12949,6 +12974,19 @@ try {
           throw error;
         }
         const index = chunkPaths.length;
+        const reusable = await checkpoint?.reusableAt(completed);
+        if (reusable) {
+          await checkpoint.append(reusable.path, reusable.duration, reusable.sha256);
+          chunkPaths.push(reusable.path); chunkDurations.push(reusable.duration);
+          completed += reusable.duration;
+          this.log('info', `${label} 分段 ${index + 1}：缺失区间已补齐，复用通过摘要校验的后续分段（${formatDurationSeconds(reusable.duration)}）。`);
+          onProgress?.(completed);
+          continue;
+        }
+        // Detect a removed workspace before spending another long window on
+        // encoding. Never silently recreate paths whose earlier media is gone.
+        await fsp.stat(mediaTemporaryDir);
+        for (const file of chunkPaths) await fsp.stat(file);
         const chunkStart = startTime + completed;
         const graphChunkStart = Math.max(0, Number(graph?.timeline?.start) || 0) + completed;
         const chunkSeconds = nativeTimestampedPass && !compatibilityPass
@@ -12957,12 +12995,15 @@ try {
           : 20;
         let chunkDuration = Math.min(chunkSeconds, duration - completed,
           completed < nativeRepairUntil - 0.001 ? nativeRepairUntil - completed : Infinity);
+        const nextRetained = checkpoint?.pendingChunks.find(item => item.start > completed + 0.001);
+        if (nextRetained) chunkDuration = Math.min(chunkDuration, nextRetained.start - completed);
         if (checkpoint) chunkDuration = await planLocalSceneChunk(checkpoint.directory, chunkDuration,
           Math.max(15_000_000, getJetsonGstreamerBitrate(crf, codec)));
         const chunkLeadingVideoPaddingSec = index === 0 ? Math.min(leadingVideoPaddingSec, chunkDuration) : 0;
         const chunkGraph = clipSceneGraph(graph, graphChunkStart, graphChunkStart + chunkDuration, { shiftTime: true });
         const scriptPath = path.join(temporaryDir, `scene-chunk-${String(index).padStart(4, '0')}.filter`);
-        const storedChunkPath = path.join(mediaTemporaryDir, `scene-chunk-${String(index).padStart(4, '0')}.mkv`);
+        const storedChunkPath = path.join(mediaTemporaryDir,
+          checkpoint?.allocateFileName() || `scene-chunk-${String(index).padStart(4, '0')}.mkv`);
         const chunkPath = checkpoint
           ? path.join(checkpoint.directory, path.basename(storedChunkPath)) : storedChunkPath;
         // Native PTS chunks are admitted only when the CUDA/NVMM runtime
@@ -13131,16 +13172,17 @@ try {
           } catch (error) {
             const damagedSourceWindow = /NVMM CUDA Scene PTS 映射未覆盖完整媒体时间/.test(
               `${error?.message || ''} ${error?.nativeFailure?.stderrTail || ''}`);
+            const nativeCrashed = ['SIGSEGV', 'SIGBUS', 'SIGABRT'].includes(error?.nativeFailure?.signal);
             if (nativeTimestampedChunk &&
-                (error?.nativeFailure?.idleTimedOut || error?.nativeFailure?.timedOut || damagedSourceWindow) &&
+                (error?.nativeFailure?.idleTimedOut || error?.nativeFailure?.timedOut || damagedSourceWindow || nativeCrashed) &&
                 !isCancelled?.()) {
               nativeRepairUntil = Math.max(nativeRepairUntil, completed + chunkDuration);
               if (chunkDuration > 20.001) {
-                this.log('warn', `${label} 分段 ${index + 1} 的 Jetson NVDEC 连续停滞，改为最长 20 秒的局部修复窗口；已完成的前序分段不重跑。`);
-                onStage?.('Jetson NVDEC 停滞，正在缩小故障范围');
+                this.log('warn', `${label} 分段 ${index + 1} 的 Jetson NVMM 停滞或崩溃${nativeCrashed ? `（${error.nativeFailure.signal}）` : ''}，改为最长 20 秒的局部修复窗口；已完成的前序分段不重跑。`);
+                onStage?.('Jetson NVMM 异常，正在缩小故障范围');
                 continue;
               }
-              this.log('warn', `${label} 分段 ${index + 1} 的 Jetson NVDEC 在 20 秒窗口内仍停滞，仅此窗口改用 CPU 解码和硬件编码；损坏帧将以最近有效画面补齐，保留弹幕与音频时间轴。`);
+              this.log('warn', `${label} 分段 ${index + 1} 的 Jetson NVMM 在 20 秒窗口内仍异常，仅此窗口改用 CPU 解码和硬件编码；损坏帧将以最近有效画面补齐，保留弹幕与音频时间轴。`);
               onStage?.(`正在用 CPU 解码修复分段 ${index + 1}`);
               nativeRenderingReported = true;
               nativeTimestampedChunk = false;
@@ -13298,9 +13340,8 @@ try {
       }
       return { checkpoint };
     } catch (error) {
-      if (checkpoint?.chunks.length && !isCancelled?.() && error?.code !== 'BR2K_MEDIA_CANCELLED') {
-        error.sceneChunkRecovery = { manifestPath: checkpoint.manifestPath, chunkCount: checkpoint.chunks.length,
-          completedSeconds: checkpoint.chunks.reduce((sum, chunk) => sum + chunk.duration, 0) };
+      if (checkpoint && !isCancelled?.() && error?.code !== 'BR2K_MEDIA_CANCELLED') {
+        error.sceneChunkRecovery = await checkpoint.reconcile();
       }
       if (isCancelled?.() || error?.code === 'BR2K_MEDIA_CANCELLED') await checkpoint?.discard();
       throw error;
@@ -13490,7 +13531,8 @@ try {
               : nativeResult.timedOut
                 ? `原生 NVMM 分段超过 ${Math.round(nativeTimeoutMs / 1000)} 秒运行时限，已终止；已处理媒体 ${nativeAttemptMediaSeconds.toFixed(1)} 秒。`
                 : '';
-            const nativeDiagnostic = redactSensitive(String(timeoutReason || nativeResult.stderr || nativeResult.stdout || nativeResult.error?.message || '原生 NVMM CUDA Scene 失败。')).replace(/\s+/g, ' ').trim().slice(-900);
+            const nativeDetail = redactSensitive(String(timeoutReason || nativeResult.stderr || nativeResult.stdout || nativeResult.error?.message || '原生 NVMM CUDA Scene 失败。')).replace(/\s+/g, ' ').trim().slice(-500);
+            const nativeDiagnostic = `退出码 ${nativeResult.status ?? '-'}，信号 ${nativeResult.signal || '-'}，已处理 ${nativeAttemptMediaSeconds.toFixed(1)} 秒：${nativeDetail}`;
             onStderr?.(`原生 NVMM CUDA Scene helper 失败：${nativeDiagnostic}`);
             this.log('warn', `${label}：原生 NVMM CUDA Scene helper 失败：${nativeDiagnostic}`);
             const nativeError = new Error(nativeDiagnostic);
@@ -14175,7 +14217,8 @@ try {
           chunkCount: completedSceneCheckpoint.chunks.length,
           completedSeconds: completedSceneCheckpoint.chunks.reduce((sum, chunk) => sum + chunk.duration, 0) };
         diagnosticContext.chunkRecovery = saved;
-        this.log('error', `已保留 ${saved.chunkCount} 个烧录分段（${formatDurationSeconds(saved.completedSeconds)}）；重试相同导出将校验并复用断点：${saved.manifestPath}`);
+        this.log('error', `已核对保留 ${saved.chunkCount} 个烧录分段（${formatDurationSeconds(saved.completedSeconds)}）；` +
+          (saved.missingWindows ? '工作盘上的部分分段已丢失，重试将补齐缺失区间并复用其余分段：' : '重试相同导出将校验并复用断点：') + saved.manifestPath);
       }
       if (error.sceneMuxRecovery && !this.exportCancelRequested) {
         preserveCompletedOutput = true;

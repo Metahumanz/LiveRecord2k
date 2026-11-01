@@ -3,12 +3,12 @@
 const { createConcatStreamSignature } = require('./ffmpeg.cjs');
 const path = require('node:path');
 
-function canReuseMergeSegment(mediaInfo, targetVideoInfo, timingInfo, assessment, videoCodec) {
+function canReuseMergeSegment(mediaInfo, targetVideoInfo, timingInfo, assessment, videoCodec, options = {}) {
   const video = mediaInfo?.videoInfo;
   const audio = mediaInfo?.audioInfo;
   if (!video || !audio || !timingInfo || timingInfo.timingSafeForCopy !== true ||
       mediaInfo.streamHeaders?.parameterSetsStable === false ||
-      assessment?.requiresNormalization || assessment?.requiresPostMergeVerification ||
+      assessment?.requiresNormalization ||
       Number(timingInfo.corruptPacketCount || 0) > 0 ||
       timingInfo.videoDtsMonotonic === false || timingInfo.audioDtsMonotonic === false) return false;
   const targetAudio = { codec: 'aac', sampleRate: 48000, channelLayout: 'stereo' };
@@ -29,8 +29,16 @@ function canReuseMergeSegment(mediaInfo, targetVideoInfo, timingInfo, assessment
   const endDeltaSec = hasPresentationEnds
     ? timingInfo.audioDurationSec - timingInfo.videoPresentationDurationSec
     : timingInfo.avEndDeltaSec;
+  // Timestamped MKV copy retains a real late video start relative to audio.
+  // This is a captured gap, not duration drift. Never erase that lead or
+  // re-encode hours merely to fill it; final concat still audits its clock.
+  const retainedVideoLead = options.preserveTimestampedLead === true && assessment?.known === true &&
+    hasPresentationEnds && Number.isFinite(timingInfo.firstVideoPts) && Number.isFinite(timingInfo.firstAudioPts) &&
+    timingInfo.firstVideoPts > timingInfo.firstAudioPts && Number(timingInfo.avStartDeltaSec) < 0 &&
+    Math.abs(timingInfo.firstAudioPts - timingInfo.firstVideoPts - timingInfo.avStartDeltaSec) <= frameSec;
+  if (assessment?.requiresPostMergeVerification && !retainedVideoLead) return false;
   return Number.isFinite(timingInfo.avStartDeltaSec) && Number.isFinite(endDeltaSec) &&
-    Math.abs(timingInfo.avStartDeltaSec) <= frameSec && Math.abs(endDeltaSec) <= 0.08;
+    (Math.abs(timingInfo.avStartDeltaSec) <= frameSec || retainedVideoLead) && Math.abs(endDeltaSec) <= 0.08;
 }
 
 function canScaleMergeOnGpu(sourceVideo, targetVideo) {

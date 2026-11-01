@@ -81,6 +81,23 @@ test('failed retry retains manifest and video, changed source refuses retry', as
   await assert.rejects(f.app.runSceneMuxRecovery(f.id), /源录像已经变化/);
 });
 
+test('mux recovery accepts retained local and replacement shared windows with nonsequential filenames', async t => {
+  const f = await fixture(t), file = path.join(f.recoveryDir, f.id);
+  const recovery = JSON.parse(await fs.readFile(file, 'utf8'));
+  const cache = path.join(f.root, 'config', 'export-chunks', 'a'.repeat(64));
+  await fs.mkdir(cache, { recursive: true });
+  const retained = path.join(cache, 'scene-chunk-0006.mkv');
+  await fs.writeFile(retained, Buffer.alloc(4096));
+  const replacement = path.join(f.mediaDir, 'scene-chunk-0007.mkv');
+  await fs.rename(f.chunkPath, replacement);
+  recovery.chunkPaths = [replacement, retained]; recovery.chunkSizes = [4096, 4096]; recovery.chunkDurations = [30, 35];
+  await fs.writeFile(file, JSON.stringify(recovery));
+  muxRun = async (_ffmpeg, args) => { await fs.writeFile(args.at(-1), Buffer.alloc(64 * 1024)); };
+  await f.app.runSceneMuxRecovery(f.id);
+  assert.equal((await fs.stat(f.finalOutputPath)).size, 64 * 1024);
+  await assert.rejects(fs.stat(retained), { code: 'ENOENT' });
+});
+
 test('cancelled mux retry leaves the encoded video available for another attempt', async t => {
   const f = await fixture(t);
   muxRun = async () => {
