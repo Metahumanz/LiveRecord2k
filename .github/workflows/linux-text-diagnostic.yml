@@ -1,0 +1,26 @@
+name: Linux text diagnostic
+
+on:
+  push:
+    branches: [codex/verify-v0.9.8-linux-text]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fontconfig fonts-noto-cjk
+      - env:
+          FFMPEG_BIN: /usr/bin/ffmpeg
+        run: node --test --test-name-pattern 'direct scrolling glyphs' scripts/desktop-burn-regression.test.cjs
