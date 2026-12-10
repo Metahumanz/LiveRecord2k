@@ -8,6 +8,7 @@ const { LiveRecordService } = require('../src/server/app/service.cjs');
 const { readDanmakuEvents } = require('../src/server/danmaku/ass.cjs');
 const { buildSceneGraph, clipSceneGraph } = require('../src/server/danmaku/scene-graph.cjs');
 const { selectDesktopScenePath } = require('../src/server/danmaku/desktop-scene-policy.cjs');
+const { collectDesktopCudaEnvironment } = require('../src/server/danmaku/desktop-cuda-conformance.cjs');
 const { runDesktopSceneExport } = require('../src/server/danmaku/desktop-scene-export.cjs');
 const { runFfmpegJob, probeMediaFileInfo, runCapturedProcess } = require('../src/server/shared/helpers.cjs');
 
@@ -16,7 +17,7 @@ async function main() {
     if (item.startsWith('--')) pairs.push([item.slice(2), list[index + 1]]);
     return pairs;
   }, []));
-  if (!args.input || !args.danmaku || !args['output-dir']) throw new Error('需要 --input、--danmaku 和 --output-dir；可选 --duration 30/300/full、--style current/h5-card/bubble/minimal、--start、--ffmpeg。');
+  if (!args.input || !args.danmaku || !args['output-dir']) throw new Error('需要 --input、--danmaku 和 --output-dir；可选 --duration 30/300/full、--style current/h5-card/bubble/minimal、--start、--ffmpeg、--cuda-report。');
   const directory = path.resolve(args['output-dir']);
   await fs.mkdir(directory, { recursive: true });
   const ffmpeg = args.ffmpeg || require('ffmpeg-static');
@@ -30,7 +31,15 @@ async function main() {
   const service = new LiveRecordService();
   service.ffmpegPath = ffmpeg;
   const codec = args.codec || 'hevc_nvenc';
-  const policy = selectDesktopScenePath(codec, stylePreset, null);
+  const cudaReportPath = args['cuda-report'];
+  let capability = null;
+  if (cudaReportPath) {
+    const visualConformance = JSON.parse(await fs.readFile(cudaReportPath, 'utf8'));
+    const environment = await collectDesktopCudaEnvironment({ ffmpegPath: ffmpeg, videoAdapters: visualConformance.environment?.videoAdapters });
+    capability = { available: true, backend: 'cuda-ffmpeg', environmentFingerprint: environment.fingerprint, visualConformance };
+  }
+  const policy = selectDesktopScenePath(codec, stylePreset, capability);
+  if (cudaReportPath && policy.target !== 'cuda') throw new Error(policy.cudaAdmission.reason || '需要通过自检的 NVENC 编码器。');
   const decoder = { value: args.decoder || 'cuda', codec: media.videoInfo.codec, label: 'CUDA', kind: 'hardware' };
   const report = { input: path.basename(args.input), duration, startTime, stylePreset, codec,
     sourceFps: media.videoInfo.fps, originalEventCount: events.length, objectCount: graph.objects.length,
@@ -70,6 +79,9 @@ async function main() {
       onProgress: (seconds) => { currentTime = Math.max(currentTime, seconds); },
       onDiagnostics: (value) => { report.verification = value; }
     });
+    if (cudaReportPath && report.verification.renderer !== policy.renderer) {
+      throw new Error(report.verification.cudaFallbackReason || '成片未使用 CUDA 合成。');
+    }
     report.ok = true;
     // PNGs make the same raw acceptance frames reviewable without extra decoding.
     for (const name of ['preflight-reference', 'preflight-actual', 'final-actual']) {

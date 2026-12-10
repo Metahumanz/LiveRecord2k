@@ -37,7 +37,11 @@ async function fixture(t) {
     concatPath: path.join(sceneDir, 'scene-chunks.ffconcat'), chunkPaths: [chunkPath], chunkDurations: [65],
     codec: 'hevc_nvv4l2', sourceCodec: 'hevc', startTime: 0, duration: 65, outputContainer: 'mp4',
     leadingAudioPaddingSec: 0, includeAudio: true, copyAudio: true,
-    sourceSize: source.size, sourceMtimeMs: source.mtimeMs, chunkSizes: [4096]
+    sourceSize: source.size, sourceMtimeMs: source.mtimeMs, chunkSizes: [4096],
+    verification: { fps: 60, sourceDurationSec: 65, chunkClocks: ['native'], sceneOptions: {
+      stylePreset: 'current', overlayMode: 'danmaku-gift', danmakuArea: 'quarter',
+      videoInfo: { width: 1920, height: 1080, fps: 60 }
+    } }
   };
   const id = 'scene-mux-1234567890-1234.json';
   await fs.writeFile(path.join(recoveryDir, id), JSON.stringify(recovery));
@@ -47,6 +51,10 @@ async function fixture(t) {
   app.log = () => {};
   app.emitState = () => {};
   app.ffmpegPath = 'fake-ffmpeg';
+  app.buildSceneGraphForRecording = async () => ({ graph: helpers.buildSceneGraph([], {
+    videoInfo: recovery.verification.sceneOptions.videoInfo, durationSec: 65
+  }), events: [] });
+  app.verifyFinalSceneTextOutput = async () => {};
   return { root, sceneDir, mediaDir, recoveryDir, cleanPath, chunkPath, finalOutputPath, id, app };
 }
 
@@ -54,6 +62,13 @@ test('retained video appears after restart and only muxes before verified public
   const f = await fixture(t);
   assert.equal((await listRecoveries(f.recoveryDir))[0].unavailableReason, '');
   let calls = 0;
+  let checks = 0;
+  f.app.verifyFinalSceneTextOutput = async options => {
+    checks++;
+    assert.equal(options.cleanPath, f.cleanPath);
+    assert.deepEqual(options.chunkClocks, ['native']);
+    await assert.rejects(fs.stat(f.finalOutputPath), { code: 'ENOENT' });
+  };
   muxRun = async (_ffmpeg, args, onStderr) => {
     calls++;
     assert.equal(args.includes(f.cleanPath), true);
@@ -64,6 +79,7 @@ test('retained video appears after restart and only muxes before verified public
   };
   await f.app.runSceneMuxRecovery(f.id);
   assert.equal(calls, 1);
+  assert.equal(checks, 1);
   assert.equal((await fs.stat(f.finalOutputPath)).size, 64 * 1024);
   assert.deepEqual(await listRecoveries(f.recoveryDir), []);
   await assert.rejects(fs.stat(f.chunkPath), { code: 'ENOENT' });
@@ -91,11 +107,33 @@ test('mux recovery accepts retained local and replacement shared windows with no
   const replacement = path.join(f.mediaDir, 'scene-chunk-0007.mkv');
   await fs.rename(f.chunkPath, replacement);
   recovery.chunkPaths = [replacement, retained]; recovery.chunkSizes = [4096, 4096]; recovery.chunkDurations = [30, 35];
+  recovery.verification.chunkClocks = ['native', 'software'];
   await fs.writeFile(file, JSON.stringify(recovery));
   muxRun = async (_ffmpeg, args) => { await fs.writeFile(args.at(-1), Buffer.alloc(64 * 1024)); };
   await f.app.runSceneMuxRecovery(f.id);
   assert.equal((await fs.stat(f.finalOutputPath)).size, 64 * 1024);
   await assert.rejects(fs.stat(retained), { code: 'ENOENT' });
+});
+
+test('mux recovery retains its chunks when final text verification rejects the output', async t => {
+  const f = await fixture(t);
+  muxRun = async (_ffmpeg, args) => { await fs.writeFile(args.at(-1), Buffer.alloc(64 * 1024)); };
+  f.app.verifyFinalSceneTextOutput = async () => { throw new Error('text mismatch'); };
+  await assert.rejects(f.app.runSceneMuxRecovery(f.id), /text mismatch/);
+  await assert.rejects(fs.stat(f.finalOutputPath), { code: 'ENOENT' });
+  assert.equal((await fs.stat(f.chunkPath)).size, 4096);
+  assert.equal((await listRecoveries(f.recoveryDir))[0].unavailableReason, '');
+});
+
+test('old recovery without scene parameters cannot publish an unchecked output', async t => {
+  const f = await fixture(t);
+  const file = path.join(f.recoveryDir, f.id);
+  const recovery = JSON.parse(await fs.readFile(file, 'utf8'));
+  delete recovery.verification;
+  await fs.writeFile(file, JSON.stringify(recovery));
+  muxRun = async () => assert.fail('old recovery started muxing');
+  await assert.rejects(f.app.runSceneMuxRecovery(f.id), /缺少原始弹幕验收参数/);
+  assert.equal((await fs.stat(f.chunkPath)).size, 4096);
 });
 
 test('cancelled mux retry leaves the encoded video available for another attempt', async t => {

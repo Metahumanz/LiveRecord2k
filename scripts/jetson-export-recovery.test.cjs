@@ -104,6 +104,10 @@ test('a later native failure retains verified local chunks and a fresh service r
   const result = await make().runChunkedJetsonSceneGraphExport(opts);
   assert.deepEqual(calls, [0, 10, 20, 20]);
   assert.equal(result.checkpoint.chunks.length, 3);
+  assert.ok(result.checkpoint.chunks.every(chunk => chunk.sceneClock === 'native'));
+  const resumed = await make().runChunkedJetsonSceneGraphExport(opts);
+  assert.deepEqual(calls, [0, 10, 20, 20]);
+  assert.deepEqual(resumed.chunkClocks, ['native', 'native', 'native']);
   // Publication and final visual checks own cache deletion, not the mux call.
   assert.equal((await fs.stat(saved.chunks[0].path)).size, 2048);
   await result.checkpoint.discard();
@@ -520,4 +524,61 @@ test('preflight selects visible text later in the clip and rejects a blank sampl
     textVerification: { events, options: { stylePreset: 'minimal' } }
   }), error => error.code === 'BR2K_SCENE_TEXT_VERIFICATION_FAILED' && error.diagnosticDirectory === dir);
   assert.ok((await fs.readdir(dir)).includes('native-preflight.mkv'), 'failed sample and request must remain available for diagnosis');
+});
+
+test('native final verification replaces a corrupt reference with nearby visible text', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-reference-retry-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const app = service();
+  const events = [0, 6].map(time => ({ type: 'danmaku', time, text: '预期弹幕', uid: 1 }));
+  const graph = helpers.buildSceneGraph(events, { stylePreset: 'minimal',
+    videoInfo: { width: 640, height: 360, fps: 60 }, durationSec: 20 });
+  const samples = [];
+  capturedRun = async () => ({ status: 0, stdout: 'pts_time=0.000000|flags=K__\npts_time=4.000000|flags=K__\nstart_time=0.000000\n' });
+  capturedVerification = async opts => {
+    samples.push(opts);
+    assert.equal(opts.requireCleanReference, true);
+    if (samples.length === 1) {
+      throw Object.assign(new Error('missing reference'), { code: 'BR2K_SCENE_REFERENCE_DECODE_FAILED' });
+    }
+    return { ok: true, matchedRatio: 0.8 };
+  };
+  const results = await app.verifyFinalSceneTextOutput({ graph, events, sceneOptions: {},
+    cleanPath: '/source.mp4', outputPath: '/output.mp4', startTime: 0, duration: 20,
+    fps: 60, directory: dir, nativeSceneClock: true });
+  assert.equal(samples.length, 2);
+  assert.equal(samples[1].sourceStart, 4.001);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].pixels.matchedRatio, 0.8);
+});
+
+test('tail retry can seek backward and uses the reused segment clock for the replacement', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-reference-tail-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const app = service();
+  const events = [];
+  const graph = helpers.buildSceneGraph(events, { stylePreset: 'current',
+    videoInfo: { width: 640, height: 360, fps: 60 }, durationSec: 1000 });
+  graph.objects = [10, 20, 970, 990].map(start => ({
+    id: String(start), type: 'Text', start, end: start + 5, frame: { x: 15, y: 15, width: 100, height: 40 },
+    props: { text: '预期弹幕', fontSize: 24 }
+  }));
+  capturedRun = async () => ({ status: 0, stdout: 'pts_time=970.000000|flags=K__\npts_time=990.000000|flags=K__\nstart_time=0.000000\n' });
+  const samples = [];
+  capturedVerification = async opts => {
+    const filter = await fs.readFile(opts.referenceScript, 'utf8');
+    samples.push({ ...opts, filter });
+    if (opts.outputTime > 990) {
+      assert.equal(opts.requireCleanReference, true);
+      assert.match(filter, /setpts=PTS,/);
+      throw Object.assign(new Error('missing reference'), { code: 'BR2K_SCENE_REFERENCE_DECODE_FAILED' });
+    }
+    return { ok: true };
+  };
+  await app.verifyFinalSceneTextOutput({ graph, events, sceneOptions: {},
+    cleanPath: '/source.mp4', outputPath: '/output.mp4', startTime: 0, duration: 1000, fps: 60,
+    directory: dir, chunkDurations: [980, 20], chunkClocks: ['software', 'native'] });
+  assert.equal(samples.at(-1).sourceStart, 970.001);
+  assert.equal(samples.at(-1).requireCleanReference, true);
+  assert.match(samples.at(-1).filter, /setpts=PTS-STARTPTS/);
 });

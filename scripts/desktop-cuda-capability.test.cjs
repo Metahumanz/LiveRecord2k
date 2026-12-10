@@ -4,15 +4,61 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   detectDesktopCudaCapability,
+  detectVideoAdapters,
   testFfmpegDesktopCudaPipeline
 } = require('../src/server/shared/helpers.cjs');
 const {
   fingerprintEnvironment
 } = require('../src/server/danmaku/desktop-cuda-conformance.cjs');
-const { canUseDesktopCudaSceneProduction, CUDA_SCENE_CONFORMANCE_VERSION } = require('../src/server/danmaku/gpu-scene-conformance.cjs');
+const { canUseDesktopCudaSceneProduction, CUDA_SCENE_CONFORMANCE_VERSION, DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS } = require('../src/server/danmaku/gpu-scene-conformance.cjs');
+const { appendHardwareDecodeInputArgs } = require('../src/server/recording/ffmpeg.cjs');
 
 const cudaFilters = new Set(['hwupload_cuda', 'overlay_cuda', 'scale_cuda']);
 const nvenc = [{ value: 'hevc_nvenc', kind: 'hardware' }];
+
+test('CUDA input limits decoder threads and preserves smaller explicit values', () => {
+  for (const [threads, expected] of [[undefined, '4'], [16, '4'], [2, '2']]) {
+    const args = [];
+    appendHardwareDecodeInputArgs(args, 'cuda', { threads, cudaOutput: true });
+    assert.deepEqual(args, ['-threads', expected, '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda']);
+  }
+});
+
+test('Windows discovers NVIDIA through nvidia-smi when CIM is inaccessible', async () => {
+  const adapters = await detectVideoAdapters({
+    platform: 'win32',
+    runProcess: async (command, args) => {
+      if (command !== 'nvidia-smi') return { status: 1, stdout: '', stderr: 'Access denied' };
+      assert.deepEqual(args, ['--query-gpu=name', '--format=csv,noheader']);
+      return { status: 0, stdout: 'NVIDIA RTX A6000\r\n' };
+    }
+  });
+  assert.deepEqual(adapters, [{ name: 'NVIDIA RTX A6000', vendor: 'nvidia' }]);
+});
+
+test('Windows keeps CIM adapters and adds NVIDIA when CIM omits it', async () => {
+  const adapters = await detectVideoAdapters({
+    platform: 'win32',
+    runProcess: async (command) => ({
+      status: 0,
+      stdout: command === 'nvidia-smi' ? 'NVIDIA RTX A6000\r\n' : '{"Name":"AMD Radeon Graphics"}'
+    })
+  });
+  assert.deepEqual(adapters, [
+    { name: 'AMD Radeon Graphics', vendor: 'amd' },
+    { name: 'NVIDIA RTX A6000', vendor: 'nvidia' }
+  ]);
+});
+
+test('Windows ignores an nvidia-smi response without a device', async () => {
+  const adapters = await detectVideoAdapters({
+    platform: 'win32',
+    runProcess: async (command) => command === 'nvidia-smi'
+      ? { status: 0, stdout: 'No devices were found\r\n' }
+      : { status: 1, stdout: '' }
+  });
+  assert.deepEqual(adapters, []);
+});
 
 test('desktop CUDA capability requires a real CUDA blend and NVENC result', async () => {
   let receivedArgs = [];
@@ -62,7 +108,7 @@ test('desktop CUDA conformance cache is tied to the runtime fingerprint', () => 
     executedAt: Date.now(),
     environmentFingerprint: fingerprint,
     cases: [
-      ...['h5-card', 'bubble', 'minimal'].flatMap((preset) => [0, 1.019].map((leadingVideoPaddingSec) => ({
+      ...DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS.flatMap((preset) => [0, 1.019].map((leadingVideoPaddingSec) => ({
         preset, leadingVideoPaddingSec, passed: true,
         coverage: { danmaku: true, avatar: true, superchat: true, gift: true, roundedCorners: true, shadow: true, move: true, fade: true, emoji: true, wideEmote: true },
         metrics: { meanAbsRgb: 0, changedRatio: 0 }

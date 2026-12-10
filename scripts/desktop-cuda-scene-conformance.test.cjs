@@ -1,18 +1,18 @@
 'use strict';
 
-// Opt-in real desktop NVIDIA gate. The ASS output is the frozen oracle; the
-// candidate rasterises an ASS alpha texture, then uploads and composites it
-// with overlay_cuda before NVENC. Per-object CUDA Scene is a different path.
+// Opt-in check on desktop NVIDIA hardware. Compare CUDA composition with the
+// frozen CPU reference for the current Scene style and legacy ASS styles.
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   CUDA_SCENE_CONFORMANCE_VERSION,
+  DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS,
   validateCudaSceneConformance
 } = require('../src/server/danmaku/gpu-scene-conformance.cjs');
 const { runDesktopCudaSceneConformance, collectDesktopCudaEnvironment } = require('../src/server/danmaku/desktop-cuda-conformance.cjs');
 
-test('desktop CUDA Scene pixels conform to frozen ASS fixtures', async (t) => {
+test('desktop CUDA Scene pixels conform to CPU Scene and ASS fixtures', async (t) => {
   if (process.env.BR2K_DESKTOP_CUDA_CONFORMANCE !== '1') return t.skip('仅在本机 NVIDIA CUDA/NVENC 环境显式执行');
   const ffmpeg = process.env.BR2K_DESKTOP_CUDA_FFMPEG || 'ffmpeg';
   const environment = await collectDesktopCudaEnvironment({ ffmpegPath: ffmpeg });
@@ -29,5 +29,5 @@ test('desktop CUDA Scene pixels conform to frozen ASS fixtures', async (t) => {
   }
   assert.equal(report.version, CUDA_SCENE_CONFORMANCE_VERSION);
   assert.equal(report.passed, true, report.reason);
-  assert.deepEqual(validateCudaSceneConformance(report), { ok: true, reason: '' });
+  assert.deepEqual(validateCudaSceneConformance(report, DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS), { ok: true, reason: '' });
 });

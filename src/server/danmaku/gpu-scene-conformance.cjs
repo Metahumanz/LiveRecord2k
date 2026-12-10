@@ -8,6 +8,7 @@
 // cannot authorize a renderer/layout that has not passed the new fixtures.
 const CUDA_SCENE_CONFORMANCE_VERSION = 'ass-compat-v8';
 const CUDA_SCENE_CONFORMANCE_PRESETS = ['h5-card', 'bubble', 'minimal'];
+const DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS = [...CUDA_SCENE_CONFORMANCE_PRESETS, 'current'];
 const CUDA_SCENE_CONFORMANCE_LEADS = [0, 1.019];
 const CUDA_SCENE_CONFORMANCE_COVERAGE = [
   'danmaku', 'avatar', 'superchat', 'gift', 'roundedCorners', 'shadow', 'move', 'fade', 'emoji', 'wideEmote'
@@ -46,7 +47,7 @@ function createCudaSceneConformanceUnavailable(reason = '尚未执行 CUDA Scene
   };
 }
 
-function validateCudaSceneConformance(report) {
+function validateCudaSceneConformance(report, presets = CUDA_SCENE_CONFORMANCE_PRESETS) {
   if (!report || report.version !== CUDA_SCENE_CONFORMANCE_VERSION) {
     return { ok: false, reason: 'CUDA Scene 像素一致性报告版本无效。' };
   }
@@ -65,7 +66,7 @@ function validateCudaSceneConformance(report) {
     };
   }
   const cases = Array.isArray(report.cases) ? report.cases : [];
-  for (const preset of CUDA_SCENE_CONFORMANCE_PRESETS) {
+  for (const preset of presets) {
     for (const leadingVideoPaddingSec of CUDA_SCENE_CONFORMANCE_LEADS) {
       const entry = cases.find((candidate) =>
         candidate?.preset === preset && sameLead(candidate.leadingVideoPaddingSec, leadingVideoPaddingSec)
@@ -116,7 +117,7 @@ function canUseDesktopCudaSceneProduction(capability, conformance, options = {})
   if (conformance?.backend !== 'cuda-ffmpeg') {
     return { ok: false, reason: '尚未执行本机桌面 CUDA Scene 像素一致性自检。' };
   }
-  const validation = validateCudaSceneConformance(conformance);
+  const validation = validateCudaSceneConformance(conformance, DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS);
   if (!validation.ok) return validation;
   const expectedFingerprint = String(options.environmentFingerprint || capability.environmentFingerprint || '').trim();
   if (!expectedFingerprint || conformance.environmentFingerprint !== expectedFingerprint) {
@@ -133,6 +134,7 @@ function canUseDesktopCudaSceneProduction(capability, conformance, options = {})
 module.exports = {
   CUDA_SCENE_CONFORMANCE_VERSION,
   CUDA_SCENE_CONFORMANCE_PRESETS,
+  DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS,
   CUDA_SCENE_CONFORMANCE_LEADS,
   CUDA_SCENE_CONFORMANCE_COVERAGE,
   CUDA_SCENE_MAX_MEAN_ABS_RGB,

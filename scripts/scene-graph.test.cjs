@@ -523,7 +523,7 @@ test('direct Scene Graph filter burns clean video in one FFmpeg pass without ASS
       { time: 1.6, text: '投喂 花 x2' }
     ];
     const layer = await writeSceneFilterScript(filterPath, graph, { duration: 3, fps: 30 });
-    assert.ok(layer.script.includes('投喂 花 x2'), 'direct renderer splits Scene text keyframes without a video intermediate');
+    assert.ok(layer.script.includes('投喂\\ 花\\ x2'), 'direct renderer splits Scene text keyframes without a video intermediate');
     assert.match(compileSceneToAss(graph).ass, /投喂 花 x2/, 'ASS keeps the same semantic text update when it can express it');
     const args = createBurnArgs({
       cleanPath,

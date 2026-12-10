@@ -6,26 +6,34 @@ const { clipSceneGraph, evaluateSceneObject } = require('./scene-graph.cjs');
 const LEGACY_PRESETS = new Set(['h5-card', 'bubble', 'minimal']);
 const MAX_SEGMENT_SECONDS = 20;
 const MAX_FILTER_LAYERS = 128;
+// The desktop texture compositor uploads one surface per frame regardless
+// of the number of CPU layers. Allow denser windows on this bounded path.
+const MAX_DESKTOP_CUDA_FILTER_LAYERS = 160;
 const AUTO_LONG_BURN_SECONDS = 300;
 
 function selectDesktopScenePath(codec, preset, capability) {
   const admission = canUseDesktopCudaSceneProduction(capability, capability?.visualConformance,
     { environmentFingerprint: capability?.environmentFingerprint });
-  // Recover the proven legacy path while retaining independently selected
-  // NVENC. The existing visual report covers only legacy presets; it cannot
-  // authorize a different preset or a per-object CUDA filter topology.
+  const legacy = LEGACY_PRESETS.has(preset);
+  const softwareRenderer = legacy ? 'libass-legacy-compatibility' : 'desktop-scene-segmented';
+  const useCuda = /^(?:h264|hevc)_nvenc$/.test(codec) && admission.ok;
   return {
-    target: 'software',
-    renderer: LEGACY_PRESETS.has(preset) ? 'libass-legacy-compatibility' : 'desktop-scene-segmented',
-    segmented: !LEGACY_PRESETS.has(preset),
+    target: useCuda ? 'cuda' : 'software',
+    renderer: useCuda ? (legacy ? 'cuda-ass-texture-compatibility' : 'cuda-scene-texture') : softwareRenderer,
+    softwareRenderer,
+    legacy,
+    segmented: !legacy,
     encoder: codec,
     cudaAdmission: admission
   };
 }
 
-function filterLayerCount(graph) {
+function filterLayerCount(graph, { legacyAss = false } = {}) {
   return graph.objects.reduce((total, object) => {
     if (object.render === false || object.end <= object.start) return total;
+    // The ASS filter renders the legacy layout. Only raster emoji use an
+    // additional FFmpeg overlay in the software compatibility path.
+    if (legacyAss) return total + Number(object.type === 'Image');
     if (object.type === 'Text') return total + 1 + (object.props?.textKeyframes?.length || 0);
     return total + (Number(object.style?.shadow?.opacity) > 0 ? 2 : 1);
   }, 0);
@@ -43,7 +51,7 @@ function planDesktopSceneSegments(graph, duration, fps = 30, options = {}) {
     let clipped;
     while (true) {
       clipped = clipSceneGraph(graph, firstFrame / frameRate, lastFrame / frameRate, { shiftTime: true });
-      if (filterLayerCount(clipped) <= limit) break;
+      if (filterLayerCount(clipped, options) <= limit) break;
       if (lastFrame - firstFrame <= 1) {
         const error = new Error(`Scene 单帧滤镜对象超过资源上限 ${limit}，已停止；请降低弹幕密度。`);
         error.code = 'BR2K_SCENE_RESOURCE_LIMIT';
@@ -80,6 +88,30 @@ function selectSceneSample(graph, duration) {
   throw error;
 }
 
+const SCENE_REFERENCE_RETRY_RADIUS_SEC = 30;
+
+function selectSceneReferenceRetrySamples(graph, duration, failedSample, keyframes = []) {
+  const candidates = new Map();
+  const failedKeyframe = keyframes.findLast(keyframe => keyframe <= failedSample.start + 0.002) ??
+    (keyframes[0] <= failedSample.start + 0.1 ? keyframes[0] : undefined);
+  for (const object of graph.objects) {
+    const sample = sampleSceneObject(graph, object, duration);
+    if (!sample || Math.abs(sample.outputTime - failedSample.outputTime) > SCENE_REFERENCE_RETRY_RADIUS_SEC) continue;
+    const keyframe = keyframes.findLast(time => time <= sample.outputTime - 1 &&
+      time >= sample.outputTime - SCENE_REFERENCE_RETRY_RADIUS_SEC);
+    if (keyframe !== undefined && keyframe === failedKeyframe) continue;
+    const start = keyframe === undefined ? Math.max(0, sample.outputTime - 2) : Math.max(0, keyframe);
+    if (Math.abs(start - failedSample.start) < (keyframe === undefined ? 4.5 : 0.001)) continue;
+    const retry = { ...sample, start, duration: Math.min(Math.max(10, sample.outputTime - start + 1), duration - start),
+      time: sample.outputTime - start };
+    const distance = Math.abs(retry.outputTime - failedSample.outputTime);
+    // Try distinct GOPs first when the source supplies keyframe timestamps.
+    const key = keyframe ?? Math.floor(start / 4.5);
+    if (!candidates.has(key) || distance < candidates.get(key).distance) candidates.set(key, { retry, distance });
+  }
+  return [...candidates.values()].sort((a, b) => a.distance - b.distance).slice(0, 3).map(value => value.retry);
+}
+
 function classifyDecodeFailure(error) {
   const detail = `${error?.ffmpegStderr || ''}\n${error?.message || ''}`;
   if (/CUDA_ERROR_OUT_OF_MEMORY|out of memory|cannot allocate memory|bad_alloc|resource temporarily unavailable/i.test(detail)) {
@@ -107,5 +139,6 @@ function selectDistributedSceneSamples(graph, duration) {
   return [...selected.values()].sort((a, b) => a.outputTime - b.outputTime);
 }
 
-module.exports = { LEGACY_PRESETS, MAX_FILTER_LAYERS, MAX_SEGMENT_SECONDS, AUTO_LONG_BURN_SECONDS,
-  selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples, classifyDecodeFailure };
+module.exports = { LEGACY_PRESETS, MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS, MAX_SEGMENT_SECONDS, AUTO_LONG_BURN_SECONDS,
+  selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples,
+  selectSceneReferenceRetrySamples, SCENE_REFERENCE_RETRY_RADIUS_SEC, classifyDecodeFailure };

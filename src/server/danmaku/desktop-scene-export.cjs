@@ -3,43 +3,100 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { clipSceneGraph } = require('./scene-graph.cjs');
-const { writeSceneFilterScript } = require('./scene-renderer.cjs');
-const { planDesktopSceneSegments, selectSceneSample, filterLayerCount, MAX_FILTER_LAYERS } = require('./desktop-scene-policy.cjs');
+const { DESKTOP_CUDA_FILTER_THREADS, writeSceneFilterScript } = require('./scene-renderer.cjs');
+const { planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples, filterLayerCount,
+  MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS } = require('./desktop-scene-policy.cjs');
 const { verifySceneOutputFrame } = require('./scene-output-verifier.cjs');
-const { createBurnArgs, createConcatCopyArgs, createBurnEncodedVideoMuxArgs, writeConcatFile } = require('../recording/ffmpeg.cjs');
+const { createBurnArgs, createConcatCopyArgs, createBurnEncodedVideoMuxArgs, formatFfmpegSeconds, writeConcatFile } = require('../recording/ffmpeg.cjs');
 const { parseFfmpegProgressTime, probeMediaFileInfo, probeMediaTimelineHealth, probeMediaClipTimelineInfo } = require('../shared/helpers.cjs');
+
+async function desktopSceneLeadingPadding(ffmpegPath, cleanPath, start, duration, fps, info) {
+  const clock = await probeMediaClipTimelineInfo(ffmpegPath, cleanPath, start, duration, info, { packetSampleDurationSec: 2 });
+  const lead = Math.max(0, Number(clock.firstVideoPts) - start);
+  return lead > 2 / fps ? Math.min(duration, lead) : 0;
+}
+
+async function writeVerificationFilters({ directory, prefix, graph, options, legacyAssPath, referenceScript }) {
+  const cleanAssPath = legacyAssPath ? path.join(directory, `${prefix}-clean.ass`) : '';
+  if (cleanAssPath) {
+    const ass = await fs.readFile(legacyAssPath, 'utf8');
+    // Shape is the fourth ASS event field (after Layer, Start and End).
+    const shapes = ass.split(/\r?\n/).filter(line =>
+      !line.startsWith('Dialogue:') || /^Dialogue:\s*[^,]*,[^,]*,[^,]*,Shape,/.test(line));
+    await fs.writeFile(cleanAssPath, shapes.join('\n'), 'utf8');
+  }
+
+  const clean = await writeSceneFilterScript(path.join(directory, `${prefix}-clean.filter`),
+    { ...graph, objects: graph.objects.filter(object => !['Text', 'Image'].includes(object.type)) },
+    { ...options, legacyAssPath: cleanAssPath });
+  const reference = referenceScript || (await writeSceneFilterScript(path.join(directory, `${prefix}-reference.filter`),
+    graph, { ...options, legacyAssPath })).filterScriptPath;
+  return { referenceScript: reference, cleanScript: clean.filterScriptPath };
+}
+
+async function verifyDesktopSceneSamples({ graph, events, segments, startTime, duration, fps, cleanPath, media, outputPath,
+  ffmpegPath, directory, legacy, writeLegacyAss, sceneOptions, runJob, onChild, onStage, checkCancelled }) {
+  const results = [];
+  for (const [index, sample] of selectDistributedSceneSamples(graph, duration).entries()) {
+    checkCancelled?.();
+    const frame = Math.min(Math.round(sample.outputTime * fps), Math.round(duration * fps) - 1);
+    const outputTime = frame / fps;
+    const segment = segments.find(window => outputTime >= window.start && outputTime < window.end);
+    if (!segment) throw new Error('无法找到成片弹幕样本对应的渲染分段。');
+    const sourceStart = startTime + segment.start;
+    // Use the same input seek precision and frame grid as the encoded chunk.
+    const time = (frame - Math.round(segment.start * fps)) / fps;
+    const prefix = index === 0 ? 'final' : `final-text-${index}`;
+    onStage?.(`正在检查成片弹幕（${outputTime.toFixed(1)}秒）`);
+    const chunk = clipSceneGraph(graph, segment.start, segment.end, { shiftTime: true });
+    const leadingVideoPaddingSec = await desktopSceneLeadingPadding(ffmpegPath, cleanPath, sourceStart, segment.duration, fps, media);
+    const legacyAssPath = legacy ? await writeLegacyAss(path.join(directory, `${prefix}.ass`), events,
+      { ...sceneOptions, startTime: sourceStart, endTime: sourceStart + segment.duration, shiftTime: true }) : '';
+    const options = { duration: segment.duration, fps, target: 'software', normalizeFrameClock: true, leadingVideoPaddingSec };
+    const filters = await writeVerificationFilters({ directory, prefix, graph: chunk, options, legacyAssPath });
+    const pixels = await verifySceneOutputFrame({ runJob, sourcePath: cleanPath, outputPath, ...filters,
+      sourceStart: formatFfmpegSeconds(sourceStart), time, outputTime,
+      graph: chunk, directory, prefix, onChild, ffmpegPath, textMask: true });
+    results.push({ outputTime, pixels });
+  }
+  return results;
+}
 
 async function runDesktopSceneExport(options) {
   const { graph, events, cleanPath, outputPath, startTime = 0, duration, fps, codec, crf, container, directory,
     decoder, includeAudio, copyAudio, writeLegacyAss, runJob, runFallback, onStderr, onChild, onFallback,
-    onStage, onProgress, onDiagnostics, isCancelled, ffmpegPath, sceneOptions } = options;
+    onStage, onPhase, onProgress, onDiagnostics, onRenderer, isCancelled, ffmpegPath, sceneOptions } = options;
   // Raster emoji add finite image streams even to the legacy ASS path.
   // Keep long desktop exports within the same object/time resource budget.
-  const policy = { ...options.policy, segmented: options.policy.segmented || graph.objects.some(o => o.type === 'Image') };
+  const softwareSegmented = options.policy.segmented || graph.objects.some(o => o.type === 'Image');
+  const policy = { ...options.policy, segmented: softwareSegmented || options.policy.target === 'cuda' };
+  const legacy = policy.legacy ?? policy.renderer === 'libass-legacy-compatibility';
+  const layerBudget = () => ({
+    maxLayers: policy.target === 'cuda' ? MAX_DESKTOP_CUDA_FILTER_LAYERS : MAX_FILTER_LAYERS,
+    legacyAss: legacy && policy.target === 'software'
+  });
   const checkCancelled = () => {
     if (!isCancelled?.()) return;
     const error = new Error('Scene 烧录已取消。');
     error.code = 'BR2K_MEDIA_CANCELLED';
     throw error;
   };
+  let sourceMedia;
   const createLayer = async (selectedGraph, name, sourceStart, span) => {
     checkCancelled();
-    const legacyAssPath = await writeLegacyAss(path.join(directory, `${name}.ass`), events,
-      { ...sceneOptions, startTime: sourceStart, endTime: sourceStart + span, shiftTime: true });
+    const legacyAssPath = legacy ? await writeLegacyAss(path.join(directory, `${name}.ass`), events,
+      { ...sceneOptions, startTime: sourceStart, endTime: sourceStart + span, shiftTime: true }) : '';
     let leadingVideoPaddingSec = 0;
     if (policy.segmented) {
-      const media = await probeMediaFileInfo(ffmpegPath, cleanPath);
-      const clock = await probeMediaClipTimelineInfo(ffmpegPath, cleanPath, sourceStart, span, media, { packetSampleDurationSec: 2 });
-      const lead = Math.max(0, Number(clock.firstVideoPts) - sourceStart);
+      sourceMedia ??= await probeMediaFileInfo(ffmpegPath, cleanPath);
       // Resetting the first decoded video PTS would read past this chunk's
       // source boundary and overlap the following chunk. Retain the measured
       // missing-video interval on the output clock, without shifting audio.
-      if (lead > 2 / fps) leadingVideoPaddingSec = Math.min(span, lead);
+      leadingVideoPaddingSec = await desktopSceneLeadingPadding(ffmpegPath, cleanPath, sourceStart, span, fps, sourceMedia);
     }
-    const layer = await writeSceneFilterScript(path.join(directory, `${name}.filter`), selectedGraph,
-      { duration: span, fps, target: policy.target, legacyAssPath, leadingVideoPaddingSec,
-        normalizeFrameClock: policy.segmented, directText: policy.segmented });
-    return { ...layer, leadingVideoPaddingSec };
+    return { duration: span, fps, target: policy.target, legacyAssPath, leadingVideoPaddingSec,
+      desktopCudaTexture: policy.target === 'cuda', normalizeFrameClock: policy.segmented,
+      directText: policy.segmented && policy.target === 'software' };
   };
   let activeDecoder = decoder;
   let completedMediaSeconds = 0;
@@ -50,30 +107,44 @@ async function runDesktopSceneExport(options) {
     onProgress?.(completedMediaSeconds);
   };
   const fontWarnings = new Set();
+  const softwareDecodeWindows = [];
   const encode = async (selectedGraph, sourceStart, span, name, target, audio, frames) => {
-    if (policy.segmented && filterLayerCount(selectedGraph) > MAX_FILTER_LAYERS) {
-      const error = new Error(`Scene 样本滤镜对象超过资源上限 ${MAX_FILTER_LAYERS}，已停止；请选择较低密度的样本或减少弹幕密度。`);
+    const budget = layerBudget();
+    if (policy.segmented && filterLayerCount(selectedGraph, budget) > budget.maxLayers) {
+      const error = new Error(`Scene 样本滤镜对象超过资源上限 ${budget.maxLayers}；请选择较低密度的样本或减少弹幕密度。`);
       error.code = 'BR2K_SCENE_RESOURCE_LIMIT';
       throw error;
     }
-    const layer = await createLayer(selectedGraph, name, sourceStart, span);
+    const layerOptions = await createLayer(selectedGraph, name, sourceStart, span);
+    const sceneCuda = layerOptions.desktopCudaTexture;
+    const writeLayer = async (selectedDecoder) => {
+      const cudaInput = sceneCuda && (selectedDecoder?.value || selectedDecoder) === 'cuda' &&
+        layerOptions.leadingVideoPaddingSec <= 0.0005;
+      const generated = await writeSceneFilterScript(path.join(directory, `${name}.filter`), selectedGraph,
+        { ...layerOptions, cudaInput });
+      return { ...generated, ...layerOptions, cudaInput };
+    };
+    let layer = await writeLayer(activeDecoder);
     checkCancelled();
     if (name !== 'preflight') {
       formalSegmentStart = sourceStart - startTime;
       formalStarted = true;
     }
-    activeDecoder = await runFallback({
-      decoder: activeDecoder,
+    const preferredDecoder = activeDecoder;
+    let ffmpegTail = '';
+    const runChunk = (selectedDecoder) => runFallback({
+      decoder: selectedDecoder,
       createArgs: (chosen) => {
         const args = createBurnArgs({ cleanPath, burnedPath: target, codec, crf,
           container: audio ? container : 'mkv', startTime: sourceStart, duration: span, fps, inputSeek: true,
-          avatarOverlay: layer, decoder: chosen, sourceCodec: decoder?.codec,
+          avatarOverlay: layer, decoder: chosen, sourceCodec: decoder?.codec, sceneCuda, sceneCudaDecode: layer.cudaInput,
           includeAudio: audio && includeAudio, copyAudio });
-        args.splice(args.length - 1, 0, '-filter_complex_threads', '1');
+        args.splice(args.length - 1, 0, '-filter_complex_threads', String(sceneCuda ? DESKTOP_CUDA_FILTER_THREADS : 1));
         if (frames) args.splice(args.length - 1, 0, '-r', String(fps), '-frames:v', String(frames));
         return args;
       },
       onStderr: (text) => {
+        ffmpegTail = (ffmpegTail + text).slice(-8192);
         for (const line of String(text).split(/[\r\n]/)) {
           if (!/Fontconfig error|failed to find any fallback with glyph|Glyph.*not found/i.test(line)) continue;
           const warning = line.replace(/\[[^\]]+@[^\]]+\]/g, '').trim().slice(0, 400);
@@ -86,8 +157,27 @@ async function runDesktopSceneExport(options) {
           if (!Number.isFinite(seconds) || /error|failed|invalid/i.test(text)) onStderr?.(text);
         } else if (/error|failed|invalid/i.test(text)) onStderr?.(text);
       }, onChild, onFallback, label: '桌面 Scene 烧录',
-      beforeRetry: () => fs.rm(target, { force: true })
+      beforeRetry: async () => {
+        await fs.rm(target, { force: true });
+        if (layer.cudaInput) layer = await writeLayer('software');
+      }
     });
+    try {
+      activeDecoder = await runChunk(preferredDecoder);
+    } catch (error) {
+      checkCancelled();
+      const detail = `${ffmpegTail}\n${error.ffmpegStderr || error.message || ''}`;
+      // FFmpeg can invalidate its CUDA frames context after a mid-stream
+      // decoder reconfiguration. Retry only this independent render window.
+      if (!policy.segmented || !layer.cudaInput ||
+          !/Impossible to convert[^\r\n]+overlay_cuda[^\r\n]+auto_scale/i.test(detail)) throw error;
+      await fs.rm(target, { force: true });
+      layer = await writeLayer('software');
+      onStderr?.(`CUDA 解码上下文重建后续接失败，当前分段改用 CPU 解码，保留 GPU 合成和硬件编码：${name}`);
+      await runChunk('software');
+      softwareDecodeWindows.push({ startTime: sourceStart, duration: span });
+      activeDecoder = preferredDecoder;
+    }
     if ([...fontWarnings].some((warning) => /Fontconfig error/i.test(warning))) {
       const error = new Error('FFmpeg Fontconfig 配置加载失败，已停止；字体诊断已保留。');
       error.code = 'BR2K_FONTCONFIG_FAILED';
@@ -103,47 +193,57 @@ async function runDesktopSceneExport(options) {
     sample.outputTime = sample.start + sample.time;
     const sampleGraph = clipSceneGraph(graph, sample.start, sample.start + sample.duration, { shiftTime: true });
     onStage?.(`正在验证有弹幕样本（${sample.duration.toFixed(1)}秒）`);
+    const sampleSourceStart = startTime + sample.start;
     const samplePath = path.join(directory, 'preflight.mkv');
-    const sampleLayer = await encode(sampleGraph, startTime + sample.start, sample.duration, 'preflight', samplePath, false);
-    const textlessAssPath = path.join(directory, 'preflight-no-text.ass');
-    let textlessAss = '';
-    if (policy.renderer === 'libass-legacy-compatibility') {
-      const body = await fs.readFile(path.join(directory, 'preflight.ass'), 'utf8');
-      await fs.writeFile(textlessAssPath, body.split(/\r?\n/).filter((line) =>
-        !line.startsWith('Dialogue:') || /^Dialogue:\s*[^,]*,[^,]*,[^,]*,Shape,/.test(line)).join('\n'), 'utf8');
-      textlessAss = textlessAssPath;
+    const preflight = async () => {
+      const sampleLayer = await encode(sampleGraph, sampleSourceStart, sample.duration, 'preflight', samplePath, false);
+      // Use the CPU renderer as the independent reference. Keep cards and
+      // avatars in the control so pixel differences isolate glyphs.
+      const cpuOptions = { duration: sample.duration, fps, target: 'software',
+        leadingVideoPaddingSec: sampleLayer.leadingVideoPaddingSec, normalizeFrameClock: policy.segmented };
+      const independentReference = (policy.segmented && !legacy) || policy.target === 'cuda';
+      const filters = await writeVerificationFilters({ directory, prefix: 'preflight', graph: sampleGraph,
+        options: cpuOptions, legacyAssPath: sampleLayer.legacyAssPath,
+        referenceScript: independentReference ? undefined : sampleLayer.filterScriptPath });
+      const verification = { sample, renderer: policy.renderer, encoder: codec, decoder: activeDecoder,
+        fontWarnings: [...fontWarnings], leadingVideoPaddingSec: sampleLayer.leadingVideoPaddingSec };
+      verification.pixels = await verifySceneOutputFrame({ runJob, sourcePath: cleanPath, outputPath: samplePath, ...filters,
+        sourceStart: formatFfmpegSeconds(sampleSourceStart), time: sample.time, graph: sampleGraph, directory, onChild, ffmpegPath, textMask: true });
+      checkCancelled();
+      const segments = policy.segmented ? planDesktopSceneSegments(graph, duration, fps, layerBudget()) : null;
+      return { verification, filters, segments };
+    };
+    let accepted;
+    try {
+      accepted = await preflight();
+    } catch (error) {
+      checkCancelled();
+      // The current Scene style still needs per-object filters on CPU.
+      if (policy.target !== 'cuda' || error.code === 'BR2K_MEDIA_CANCELLED' || error.code === 'BR2K_FONTCONFIG_FAILED' ||
+          (error.code === 'BR2K_SCENE_RESOURCE_LIMIT' && !legacy)) throw error;
+      policy.target = 'software';
+      policy.renderer = policy.softwareRenderer;
+      policy.segmented = softwareSegmented;
+      onRenderer?.(policy.renderer);
+      const reason = String(error.message || error).slice(0, 1000);
+      onStderr?.(`桌面 CUDA 合成样片预检失败，正式导出改用 CPU 合成：${reason}`);
+      await fs.rm(samplePath, { force: true });
+      accepted = await preflight();
+      accepted.verification.cudaFallbackReason = reason;
     }
-    // The control retains cards/avatars and the identical input clock; only
-    // text disappears. Its difference from the oracle is a glyph-only mask,
-    // even if the ASS compatibility layout differs from preview geometry.
-    const cleanLayer = await writeSceneFilterScript(path.join(directory, 'preflight-clean.filter'),
-      { ...sampleGraph, objects: sampleGraph.objects.filter((object) => !['Text', 'Image'].includes(object.type)) },
-      { duration: sample.duration, fps, target: 'software', legacyAssPath: textlessAss,
-        leadingVideoPaddingSec: sampleLayer.leadingVideoPaddingSec, normalizeFrameClock: policy.segmented });
-    // Verify optimised text against the established texture renderer rather
-    // than regenerating the candidate's drawtext chain as its own oracle.
-    const referenceLayer = policy.segmented && policy.renderer !== 'libass-legacy-compatibility'
-      ? await writeSceneFilterScript(path.join(directory, 'preflight-reference.filter'), sampleGraph,
-        { duration: sample.duration, fps, target: 'software', directText: false,
-          leadingVideoPaddingSec: sampleLayer.leadingVideoPaddingSec, normalizeFrameClock: true })
-      : sampleLayer;
-    const verification = { sample, renderer: policy.renderer, encoder: codec, decoder: activeDecoder,
-      fontWarnings: [...fontWarnings], leadingVideoPaddingSec: sampleLayer.leadingVideoPaddingSec };
-    verification.pixels = await verifySceneOutputFrame({ runJob, sourcePath: cleanPath, outputPath: samplePath,
-      referenceScript: referenceLayer.filterScriptPath, cleanScript: cleanLayer.filterScriptPath,
-      sourceStart: startTime + sample.start, time: sample.time, graph: sampleGraph, directory, onChild, ffmpegPath, textMask: true });
+    const { verification, filters, segments } = accepted;
     onDiagnostics?.(verification);
     checkCancelled();
+    onPhase?.('render');
     const chunks = [];
-    if (policy.segmented) {
-      const segments = planDesktopSceneSegments(graph, duration, fps);
+    if (segments) {
       verification.segmentCount = segments.length;
       const totalFrames = segments.reduce((sum, segment) => sum + segment.frames, 0);
       verification.frameCount = totalFrames;
       for (let index = 0; index < segments.length; index++) {
         checkCancelled();
         const segment = segments[index];
-        onStage?.(`正在分段合成 Scene：${index + 1}/${segments.length}`);
+        onStage?.(`正在分段${policy.target === 'cuda' ? ' CUDA ' : ''}合成 Scene：${index + 1}/${segments.length}`);
         const chunkGraph = clipSceneGraph(graph, segment.start, segment.end, { shiftTime: true });
         const target = path.join(directory, `chunk-${index}.mkv`);
         const chunkLayer = await encode(chunkGraph, startTime + segment.start, segment.duration, `chunk-${index}`, target, false, segment.frames);
@@ -160,10 +260,14 @@ async function runDesktopSceneExport(options) {
       const concatPath = path.join(directory, 'chunks.concat');
       const joined = path.join(directory, 'joined.mkv');
       await writeConcatFile(concatPath, chunks, { durations: segments.map((segment) => segment.duration) });
-      await runJob(createConcatCopyArgs({ concatPath, outputPath: joined, container: 'mkv', streamCodec: codec }), onStderr, { onChild });
+      onStage?.('正在拼接已渲染的 Scene 分段');
+      await runJob(createConcatCopyArgs({ concatPath, outputPath: joined, container: 'mkv', streamCodec: codec,
+        reportProgress: false }), onStderr, { onChild });
+      onPhase?.('mux');
       onStage?.('正在封装音视频并验证连续性');
       await runJob(createBurnEncodedVideoMuxArgs({ encodedVideoPath: joined, cleanPath, outputPath, codec,
         sourceCodec: decoder?.codec, fps, startTime, duration, container, includeAudio, copyAudio, preserveVideoTimestamps: true }), onStderr, { onChild });
+      onPhase?.('verify');
       const finalInfo = await probeMediaFileInfo(ffmpegPath, outputPath);
       const health = await probeMediaTimelineHealth(ffmpegPath, outputPath, finalInfo, { packetSampleDurationSec: 1 });
       verification.timeline = health;
@@ -173,14 +277,21 @@ async function runDesktopSceneExport(options) {
     } else {
       onStage?.('正在 ASS 兼容合成并编码');
       await encode(graph, startTime, duration, 'formal', outputPath, true);
+      onPhase?.('verify');
     }
     checkCancelled();
-    onStage?.('正在抽帧验证成片弹幕');
-    verification.finalPixels = await verifySceneOutputFrame({ runJob, sourcePath: cleanPath, outputPath,
-      referenceScript: referenceLayer.filterScriptPath, cleanScript: cleanLayer.filterScriptPath,
-      sourceStart: startTime + sample.start, time: sample.time, outputTime: sample.outputTime,
-      graph: sampleGraph, directory, prefix: 'final', onChild, ffmpegPath, textMask: true });
+    if (segments) {
+      verification.distributedPixels = await verifyDesktopSceneSamples({ graph, events, segments, startTime, duration, fps,
+        cleanPath, media: sourceMedia, outputPath, ffmpegPath, directory, legacy, writeLegacyAss, sceneOptions, runJob, onChild, onStage, checkCancelled });
+      verification.finalPixels = verification.distributedPixels[0].pixels;
+    } else {
+      onStage?.('正在抽帧验证成片弹幕');
+      verification.finalPixels = await verifySceneOutputFrame({ runJob, sourcePath: cleanPath, outputPath, ...filters,
+        sourceStart: formatFfmpegSeconds(sampleSourceStart), time: sample.time, outputTime: sample.outputTime,
+        graph: sampleGraph, directory, prefix: 'final', onChild, ffmpegPath, textMask: true });
+    }
     verification.decoder = activeDecoder;
+    verification.softwareDecodeWindows = softwareDecodeWindows;
     verification.completedMediaSeconds = duration;
     verification.fontWarnings = [...fontWarnings];
     await fs.writeFile(path.join(directory, 'verification.json'), JSON.stringify(verification, null, 2), 'utf8');

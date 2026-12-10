@@ -19,6 +19,7 @@ async function readRecovery(directory, id) {
       data.chunkPaths.length > 1000 || !Array.isArray(data.chunkSizes) ||
       data.chunkSizes.length !== data.chunkPaths.length || !Array.isArray(data.chunkDurations) ||
       data.chunkDurations.length !== data.chunkPaths.length ||
+      data.chunkDurations.some(duration => !Number.isFinite(duration) || duration <= 0) ||
       !['mp4', 'mkv'].includes(data.outputContainer) ||
       !Number.isFinite(data.duration) || data.duration <= 0 ||
       !Number.isFinite(data.startTime) || data.startTime < 0) {
@@ -34,6 +35,15 @@ async function readRecovery(directory, id) {
 }
 
 async function checkRecoveryFiles(data) {
+  const verification = data.verification;
+  if (!verification || !Number.isFinite(verification.fps) || verification.fps <= 0 ||
+      !Number.isFinite(verification.sourceDurationSec) || verification.sourceDurationSec <= 0 ||
+      !verification.sceneOptions?.stylePreset || !verification.sceneOptions?.overlayMode ||
+      !verification.sceneOptions?.danmakuArea || !verification.sceneOptions?.videoInfo ||
+      !Array.isArray(verification.chunkClocks) || verification.chunkClocks.length !== data.chunkPaths.length ||
+      verification.chunkClocks.some(clock => !['native', 'cuda', 'software'].includes(clock))) {
+    return '恢复清单缺少原始弹幕验收参数，请按原参数重新导出以复用可用的烧录断点。';
+  }
   try {
     const source = await fs.lstat(data.cleanPath);
     if (!source.isFile() || source.size !== data.sourceSize ||

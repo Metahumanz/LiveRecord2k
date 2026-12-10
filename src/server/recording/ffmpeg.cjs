@@ -205,6 +205,13 @@ function getNativeSoftwareDecoder(sourceCodec) {
 
 function appendHardwareDecodeInputArgs(args, decoder, options = {}) {
   const value = String(decoder?.value || decoder || '').trim().toLowerCase();
+  let threads = options.threads;
+  if (value === 'cuda') {
+    // On high-core systems FFmpeg's automatic frame threading can allocate
+    // more NVDEC surfaces than the driver accepts. Preserve smaller limits.
+    threads = Math.min(threads || 4, 4);
+  }
+  if (threads) args.push('-threads', String(threads));
   if (!value || value === 'software') {
     const nativeDecoder = getNativeSoftwareDecoder(options.sourceCodec || decoder?.codec);
     if (nativeDecoder) args.push('-c:v', nativeDecoder);
@@ -922,7 +929,8 @@ function createBurnArgs({
   copyAudio = false,
   decoder = 'software',
   sourceCodec = '',
-  sceneCuda = false
+  sceneCuda = false,
+  sceneCudaDecode = sceneCuda
 }) {
   const hasStart = Number.isFinite(Number(startTime)) && Number(startTime) > 0;
   const hasDuration = Number.isFinite(Number(duration)) && Number(duration) > 0;
@@ -954,7 +962,7 @@ function createBurnArgs({
       ? sceneCudaDevice
       : avatarCompositeBackend === 'cuda' && decoder === 'cuda' ? avatarCompositeDevice : '',
     sourceCodec,
-    cudaOutput: sceneCuda && String(decoder?.value || decoder || '').toLowerCase() === 'cuda'
+    cudaOutput: sceneCuda && sceneCudaDecode && String(decoder?.value || decoder || '').toLowerCase() === 'cuda'
   });
   if (inputSeek && hasStart) {
     args.push('-ss', formatFfmpegSeconds(inputSeekStart));
@@ -2054,8 +2062,10 @@ function createMergeKeyframeHeaderArgs(codec) {
   return /h264|avc/i.test(codec || '') ? ['-bsf:v', 'h264_mp4toannexb,dump_extra=freq=keyframe'] : [];
 }
 
-function createConcatCopyArgs({ concatPath, outputPath, container, streamCodec, moovReserveBytes = 0 }) {
-  const args = ['-hide_banner', '-nostats', '-progress', 'pipe:2', '-y', '-f', 'concat', '-safe', '0', '-i', concatPath, '-map', '0', '-c', 'copy'];
+function createConcatCopyArgs({ concatPath, outputPath, container, streamCodec, moovReserveBytes = 0, reportProgress = true }) {
+  const args = ['-hide_banner', '-nostats'];
+  if (reportProgress) args.push('-progress', 'pipe:2');
+  args.push('-y', '-f', 'concat', '-safe', '0', '-i', concatPath, '-map', '0', '-c', 'copy');
   if (container === 'mp4') {
     if (isHevcCodec(streamCodec)) {
       args.push('-tag:v', 'hvc1');
@@ -2155,8 +2165,6 @@ function createNormalizeSegmentArgs({
     '1',
     '-filter_complex_threads',
     '1',
-    '-threads',
-    String(Math.max(1, Number(decoderThreads) || 2)),
     '-fflags',
     '+genpts+discardcorrupt',
     // Reconnect captures can contain a few broken HEVC NALs. Drop only those
@@ -2165,7 +2173,10 @@ function createNormalizeSegmentArgs({
     '-err_detect',
     'ignore_err'
   ];
-  appendHardwareDecodeInputArgs(args, decoder, { sourceCodec: sourceCodec || targetVideoInfo?.codec });
+  appendHardwareDecodeInputArgs(args, decoder, {
+    sourceCodec: sourceCodec || targetVideoInfo?.codec,
+    threads: Math.max(1, Number(decoderThreads) || 2)
+  });
   if (safeRecoverySeekSec > 0) {
     args.push('-ss', formatFfmpegSeconds(safeRecoverySeekSec));
   }
@@ -2266,14 +2277,15 @@ function createNormalizeRawVideoArgs({
     '1',
     '-filter_complex_threads',
     '1',
-    '-threads',
-    String(Math.max(1, Number(decoderThreads) || 2)),
     '-fflags',
     '+genpts+discardcorrupt',
     '-err_detect',
     'ignore_err'
   ];
-  appendHardwareDecodeInputArgs(args, decoder, { sourceCodec: sourceCodec || targetVideoInfo?.codec });
+  appendHardwareDecodeInputArgs(args, decoder, {
+    sourceCodec: sourceCodec || targetVideoInfo?.codec,
+    threads: Math.max(1, Number(decoderThreads) || 2)
+  });
   if (safeRecoverySeekSec > 0) {
     args.push('-ss', formatFfmpegSeconds(safeRecoverySeekSec));
   }
@@ -2633,10 +2645,10 @@ async function writeConcatFile(concatPath, filePaths, options = {}) {
       // H.26x B-frames make a container's final decode timestamp earlier than
       // its final presentation timestamp. The concat demuxer otherwise uses
       // that shortened value as the next chunk's origin, advancing video a
-      // few frames at every boundary. The caller supplies the exact source
-      // time window when it is known.
+      // few frames at every boundary. FFmpeg adds these windows before
+      // rescaling to the stream clock, so keep its microsecond precision.
       if (Number.isFinite(duration) && duration > 0) {
-        lines.push(`duration ${formatFfmpegSeconds(duration)}`);
+        lines.push(`duration ${Number(duration.toFixed(6))}`);
       }
       return lines.join('\n');
     })
@@ -2736,6 +2748,7 @@ module.exports = {
   getV4l2TargetBitrate,
   getJetsonGstreamerBitrate,
   appendWhitelistedVideoEncoderArgs,
+  formatFfmpegSeconds,
   formatGstreamerFramerate,
   createAssFilter,
   createRecordingArgs,
