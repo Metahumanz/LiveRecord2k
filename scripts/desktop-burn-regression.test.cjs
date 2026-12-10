@@ -446,7 +446,10 @@ test('direct scrolling glyphs match the canonical texture path through motion an
       for (let i = 0; i < clean.length; i += 3) {
         clean[i] = 32; clean[i + 1] = 48; clean[i + 2] = 64;
       }
-      if (at >= 1.6) assert.equal(compareSceneTextPixels(images[1], images[0], clean, graph, at, true).ok, true);
+      if (at >= 1.6) {
+        const pixels = compareSceneTextPixels(images[1], images[0], clean, graph, at, true);
+        assert.ok(pixels.ok, `滚动字形在 ${at}s 的像素比对失败：${JSON.stringify(pixels)}`);
+      }
     }
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
