@@ -10,7 +10,9 @@ const crypto = require('node:crypto');
 const { emojiAssetId, imageUrl: normalizeEmojiUrl } = require('../danmaku/emoji.cjs');
 const { spawn } = require('node:child_process');
 const {
-  selectDesktopScenePath, selectSceneSample, selectDistributedSceneSamples, classifyDecodeFailure, AUTO_LONG_BURN_SECONDS
+  selectDesktopScenePath, selectSceneSample, selectDistributedSceneSamples, selectSceneReferenceRetrySamples,
+  SCENE_REFERENCE_RETRY_RADIUS_SEC,
+  classifyDecodeFailure, AUTO_LONG_BURN_SECONDS
 } = require('../danmaku/desktop-scene-policy.cjs');
 const { runDesktopSceneExport } = require('../danmaku/desktop-scene-export.cjs');
 const { createSceneChunkProgress } = require('../danmaku/scene-chunk-progress.cjs');
@@ -269,7 +271,7 @@ const { runBounded } = require('../shared/bounded-work.cjs');
 const { buildSceneGraphJob } = require('../danmaku/scene-build-job.cjs');
 const { getJetsonGstreamerBitrate } = require('../recording/ffmpeg.cjs');
 const { BufferedJsonlWriter } = require('../recording/jsonl-writer.cjs');
-const { runJetsonEndToEndSelfTest: runJetsonBurnEndToEndSelfTest } = require('../recording/jetson-self-test.cjs');
+const { runJetsonEndToEndSelfTest: runJetsonBurnEndToEndSelfTest, resolveFfprobePath } = require('../recording/jetson-self-test.cjs');
 const { createAss } = require('../danmaku/ass.cjs');
 const {
   NATIVE_EARLY_FALLBACK_SEC,
@@ -12664,9 +12666,26 @@ try {
       if (!info.videoInfo || (await getFileSize(attemptPath)) < 32 * 1024) throw new Error('封装恢复成片没有有效视频流。');
       if (recovery.includeAudio && !info.audioInfo) throw new Error('封装恢复成片缺少预期的源音频。');
       const timing = await probeMediaTimelineInfo(this.ffmpegPath, attemptPath, info, { timeoutMs: 30000 });
-      if (!timing.timingSafeForCopy || Math.abs(timing.videoPresentationDurationSec - recovery.duration) > 0.25) {
+      if (!assessSceneExportTimeline(timing, recovery.duration, recovery.verification.fps).ok) {
         throw new Error(`封装恢复成片时间轴未通过验收：${Number(timing.videoPresentationDurationSec || 0).toFixed(3)}s / ${recovery.duration.toFixed(3)}s。`);
       }
+      const { sceneOptions, fps, sourceDurationSec, chunkClocks, cfrSceneClock } = recovery.verification;
+      const recording = this.hydrateRecordingFromLibrary(this.normalizeRecording({ cleanPath: recovery.cleanPath }));
+      const endTime = recovery.startTime + recovery.duration;
+      const { graph, events } = await this.buildSceneGraphForRecording(recording, {
+        ...sceneOptions, durationSec: sourceDurationSec, clipStart: recovery.startTime, clipEnd: endTime
+      });
+      const onChild = child => {
+        this.exportProcess = child;
+        if (child && this.exportCancelRequested) requestFfmpegStop(child, { graceful: false, timeoutMs: 1500 });
+      };
+      await this.verifyFinalSceneTextOutput({
+        graph: clipSceneGraph(graph, recovery.startTime, endTime, { shiftTime: true }),
+        events, sceneOptions, fps, cfrSceneClock, chunkClocks, chunkDurations: recovery.chunkDurations,
+        cleanPath: recovery.cleanPath, outputPath: attemptPath, startTime: recovery.startTime,
+        duration: recovery.duration, directory: sceneDir, onChild, isCancelled: () => this.exportCancelRequested
+      });
+      if (this.exportCancelRequested) throw Object.assign(new Error('封装恢复已取消。'), { code: 'BR2K_MEDIA_CANCELLED' });
       verifiedOutput = true;
       await atomicReplaceFile(attemptPath, recovery.finalOutputPath, { isCancelled: () => this.exportCancelRequested });
       completed = true;
@@ -12703,29 +12722,49 @@ try {
     }
   }
 
-  async probeJetsonNativeSceneForSource({
-    graph,
-    cleanPath,
-    codec,
-    sourceCodec,
-    sourceFrameRate = '',
-    crf,
-    fps,
-    width,
-    height,
-    startTime,
-    duration,
-    temporaryDir,
-    decoder,
-    label = 'Jetson CUDA Scene',
-    onPreparing,
-    onStage,
-    onChild,
-    isCancelled,
-    textVerification = null,
-    sampleDurationSec = 5
-  } = {}) {
-    const sample = textVerification ? selectSceneSample(graph, duration) : { start: 0, duration: Math.max(1, Number(sampleDurationSec) || 5) };
+  async findSceneReferenceRetries({ graph, duration, startTime, cleanPath, sample, onChild, isCancelled }) {
+    const clipStart = Math.max(0, Number(startTime) || 0);
+    const center = clipStart + sample.outputTime;
+    const from = Math.max(0, center - SCENE_REFERENCE_RETRY_RADIUS_SEC);
+    const until = Math.min(clipStart + duration, center + SCENE_REFERENCE_RETRY_RADIUS_SEC);
+    const probe = await runCapturedProcess(resolveFfprobePath(this.ffmpegPath), [
+      '-v', 'error', '-select_streams', 'v:0', '-read_intervals', `${from}%${until}`,
+      '-show_packets', '-show_entries', 'packet=pts_time,flags:format=start_time', '-of', 'compact=p=0', cleanPath
+    ], { onChild, timeoutMs: 10000, maxOutputBytes: 512 * 1024 });
+    if (isCancelled?.()) throw Object.assign(new Error('导出已取消。'), { code: 'BR2K_MEDIA_CANCELLED' });
+    const output = probe.status === 0 ? String(probe.stdout || '') : '';
+    const origin = Number(output.match(/^start_time=([-\d.]+)/m)?.[1]) || 0;
+    const keyframes = [...new Set([...output.matchAll(/^pts_time=([-\d.]+)\|flags=K[^\r\n]*/gm)]
+      .map(match => Number(match[1]) - origin - clipStart + 0.001)
+      .filter(time => time >= 0 && time < duration))].sort((a, b) => a - b);
+    return selectSceneReferenceRetrySamples(graph, duration, sample, keyframes);
+  }
+
+  async probeJetsonNativeSceneForSource(options = {}, referenceRetries = null) {
+    const {
+      graph,
+      cleanPath,
+      codec,
+      sourceCodec,
+      sourceFrameRate = '',
+      crf,
+      fps,
+      width,
+      height,
+      startTime,
+      duration,
+      temporaryDir,
+      decoder,
+      label = 'Jetson CUDA Scene',
+      onPreparing,
+      onStage,
+      onChild,
+      isCancelled,
+      textVerification = null,
+      sampleDurationSec = 5
+    } = options;
+    const sample = referenceRetries?.[0] || (textVerification ? selectSceneSample(graph, duration)
+      : { start: 0, duration: Math.max(1, Number(sampleDurationSec) || 5) });
     const probeDuration = Math.min(sample.duration, Math.max(0.001, Number(duration) || 0.001));
     const probeStart = Math.max(0, Number(startTime) || 0) + sample.start;
     const requestPath = path.join(temporaryDir, 'native-preflight.json');
@@ -12865,7 +12904,7 @@ try {
           runJob: (...args) => runFfmpegJob(this.ffmpegPath, ...args), sourcePath: cleanPath, outputPath,
           referenceScript: reference.filterScriptPath, cleanScript: clean.filterScriptPath,
           sourceStart: probeStart, time: at, outputTime: at, graph: probeGraph, directory: temporaryDir,
-          prefix: 'native-preflight', onChild, ffmpegPath: this.ffmpegPath, textMask: true
+          prefix: 'native-preflight', onChild, ffmpegPath: this.ffmpegPath, textMask: true, requireCleanReference: true
         });
       }
       return { ok: true, metrics, pixels, durationSec: probeDuration };
@@ -12874,7 +12913,15 @@ try {
         error.code = 'BR2K_MEDIA_CANCELLED';
         throw error;
       }
-      if (error?.code === 'BR2K_SCENE_TEXT_VERIFICATION_FAILED') {
+      if (error?.code === 'BR2K_SCENE_REFERENCE_DECODE_FAILED') {
+        const retries = referenceRetries?.slice(1) || await this.findSceneReferenceRetries({ ...options, sample });
+        if (retries.length) {
+          this.log('warn', `${label}：弹幕参考帧解码异常，改用片段 ${retries[0].outputTime.toFixed(2)} 秒重新验收。`);
+          preservePreflightDiagnostic = true;
+          return this.probeJetsonNativeSceneForSource(options, retries);
+        }
+      }
+      if (['BR2K_SCENE_TEXT_VERIFICATION_FAILED', 'BR2K_SCENE_REFERENCE_DECODE_FAILED'].includes(error?.code)) {
         preservePreflightDiagnostic = true;
         error.diagnosticDirectory = temporaryDir;
         throw error;
@@ -12895,11 +12942,12 @@ try {
     startTime, duration, outputContainer, includeAudio, copyAudio, leadingVideoPaddingSec = 0,
     leadingAudioPaddingSec = 0, decoder, temporaryDir, mediaTemporaryDir = temporaryDir, legacyEvents = [], legacySceneOptions = {},
     nativeChunkSeconds = JETSON_NATIVE_SCENE_CHUNK_SECONDS,
-    finalOutputPath = '', sharedOutput = false,
+    finalOutputPath = '', sharedOutput = false, sourceDurationSec,
     onStderr, onChild, onProgress, onPreparing, onPhase, onStage, onNativePreflight, isCancelled, label
   }) {
     const chunkPaths = [];
     const chunkDurations = [];
+    const chunkClocks = [];
     const scriptPaths = [];
     const concatPath = path.join(temporaryDir, 'scene-chunks.ffconcat');
     const cudaSceneAdmission = canUseCudaSceneProduction(
@@ -12958,6 +13006,7 @@ try {
     let nativeTimestampedPass = nativeTimestampedAdmission;
     let compatibilityPass = !useCudaSceneRenderer;
     let nativeRepairUntil = 0;
+    const legacyClock = nativeTimestampedAdmission ? 'native' : useCudaSceneRenderer ? 'cuda' : 'software';
     let completed = 0;
     let preserveMuxInputs = false;
     const checkpoint = useCudaSceneRenderer && finalOutputPath ? await openSceneChunkCheckpoint({
@@ -12969,6 +13018,7 @@ try {
     if (checkpoint?.chunks.length) {
       chunkPaths.push(...checkpoint.chunks.map(chunk => chunk.path));
       chunkDurations.push(...checkpoint.chunks.map(chunk => chunk.duration));
+      chunkClocks.push(...checkpoint.chunks.map(chunk => chunk.sceneClock || legacyClock));
       completed = chunkDurations.reduce((sum, value) => sum + value, 0);
       this.log('info', `${label}：已复用 ${chunkPaths.length} 个通过摘要校验的烧录分段（${formatDurationSeconds(completed)}），从断点继续。`);
       onProgress?.(completed);
@@ -12983,8 +13033,10 @@ try {
         const index = chunkPaths.length;
         const reusable = await checkpoint?.reusableAt(completed);
         if (reusable) {
-          await checkpoint.append(reusable.path, reusable.duration, reusable.sha256);
+          const clock = reusable.sceneClock || legacyClock;
+          await checkpoint.append(reusable.path, reusable.duration, reusable.sha256, clock);
           chunkPaths.push(reusable.path); chunkDurations.push(reusable.duration);
+          chunkClocks.push(clock);
           completed += reusable.duration;
           this.log('info', `${label} 分段 ${index + 1}：缺失区间已补齐，复用通过摘要校验的后续分段（${formatDurationSeconds(reusable.duration)}）。`);
           onProgress?.(completed);
@@ -13018,6 +13070,7 @@ try {
         // this pass rather than mixing an elementary fallback chunk into the
         // timestamped concat timeline.
         let nativeTimestampedChunk = nativeTimestampedPass;
+        let sceneClock = 'software';
         // Every Jetson chunk now has a PTS-bearing container.  The native
         // NVMM path writes Matroska directly; the I420 compatibility path
         // uses the same matroskamux contract so concat never reconstructs a
@@ -13176,6 +13229,7 @@ try {
               throw new Error('原生 NVMM PTS bridge 未通过逐帧覆盖校验。');
             }
             nativeMetrics = cudaResult?.nativeMetrics || null;
+            sceneClock = nativeMetrics || nativeTimestampedChunk ? 'native' : 'cuda';
           } catch (error) {
             const damagedSourceWindow = /NVMM CUDA Scene PTS 映射未覆盖完整媒体时间/.test(
               `${error?.message || ''} ${error?.nativeFailure?.stderrTail || ''}`);
@@ -13291,11 +13345,12 @@ try {
             }
           }
           storedPath = copied ? storedChunkPath : chunkPath;
-          await checkpoint.append(storedPath, chunkDuration, sha256);
+          await checkpoint.append(storedPath, chunkDuration, sha256, sceneClock);
           if (!copied) throw new Error('烧录分段复制到工作盘失败，已保留本地分段；重试相同导出可继续。');
-        } else if (checkpoint) await checkpoint.append(storedPath, chunkDuration);
+        } else if (checkpoint) await checkpoint.append(storedPath, chunkDuration, undefined, sceneClock);
         chunkPaths.push(storedPath);
         chunkDurations.push(chunkDuration);
+        chunkClocks.push(sceneClock);
         completed += chunkDuration;
         onProgress?.(completed);
       }
@@ -13326,7 +13381,9 @@ try {
             cleanPath, finalOutputPath, outputPath, concatPath, chunkPaths: [...chunkPaths],
             chunkDurations: [...chunkDurations],
             codec, sourceCodec, startTime, duration, outputContainer,
-            leadingAudioPaddingSec, includeAudio, copyAudio
+            leadingAudioPaddingSec, includeAudio, copyAudio,
+            verification: { fps, sourceDurationSec, sceneOptions: legacySceneOptions, chunkClocks,
+              cfrSceneClock: Boolean(decoder?.normalizedFps) }
           };
           try {
             const source = await fsp.stat(cleanPath);
@@ -13345,7 +13402,7 @@ try {
         }
         throw error;
       }
-      return { checkpoint };
+      return { checkpoint, chunkDurations, chunkClocks };
     } catch (error) {
       if (checkpoint && !isCancelled?.() && error?.code !== 'BR2K_MEDIA_CANCELLED') {
         error.sceneChunkRecovery = await checkpoint.reconcile();
@@ -13643,14 +13700,27 @@ try {
     }
   }
 
-  async verifyFinalSceneTextOutput({ graph, events, sceneOptions, cleanPath, outputPath, startTime, duration, fps, directory, onChild, isCancelled, onStage, nativeSceneClock = false, cudaSceneCoordinates = false, cfrSceneClock = false }) {
+  async verifyFinalSceneTextOutput({ graph, events, sceneOptions, cleanPath, outputPath, startTime, duration, fps, directory,
+    onChild, isCancelled, onStage, nativeSceneClock = false, cudaSceneCoordinates = false, cfrSceneClock = false,
+    chunkDurations = [], chunkClocks = [] }) {
     const samples = selectDistributedSceneSamples(graph, duration);
+    let chunkEnd = 0;
+    const windows = chunkDurations.map((seconds, index) => {
+      chunkEnd += seconds;
+      return { end: chunkEnd, clock: chunkClocks[index] };
+    });
     const results = [];
-    for (const [index, selectedSample] of samples.entries()) {
+    let referenceRetries = null;
+    for (let index = 0; index < samples.length; index++) {
+      const selectedSample = referenceRetries?.shift() || samples[index];
+      const clock = windows.find(window => selectedSample.outputTime < window.end)?.clock;
+      const nativeClock = clock ? clock === 'native' : nativeSceneClock;
+      const roundCoordinates = clock ? clock !== 'software' : nativeClock || cudaSceneCoordinates;
+      const normalizeFrameClock = cfrSceneClock && !nativeClock;
       // CFR drawing occurs only at whole frame times from the clip origin.
       // Snapping the local time but leaving its window at an arbitrary VFR
       // offset compared moving glyphs between frames (6px on the real 4K).
-      const sample = cfrSceneClock
+      const sample = normalizeFrameClock
         ? { ...selectedSample, start: Math.round(selectedSample.start * fps) / fps }
         : selectedSample;
       if (isCancelled?.()) { const error = new Error('导出已取消。'); error.code = 'BR2K_MEDIA_CANCELLED'; throw error; }
@@ -13664,21 +13734,31 @@ try {
       if (ass) await fsp.writeFile(noText, (await fsp.readFile(ass, 'utf8')).split(/\r?\n/).filter(line =>
         !line.startsWith('Dialogue:') || /^Dialogue:\s*[^,]*,[^,]*,[^,]*,Shape,/.test(line)).join('\n'));
       const reference = await writeSceneFilterScript(path.join(directory, prefix + '.filter'), sampleGraph,
-        { duration: sample.duration, fps, target: 'software', legacyAssPath: ass, preserveInputClock: nativeSceneClock, normalizeFrameClock: cfrSceneClock, roundCoordinates: nativeSceneClock || cudaSceneCoordinates });
+        { duration: sample.duration, fps, target: 'software', legacyAssPath: ass, preserveInputClock: nativeClock, normalizeFrameClock, roundCoordinates });
       const clean = await writeSceneFilterScript(path.join(directory, prefix + '-clean.filter'),
         { ...sampleGraph, objects: sampleGraph.objects.filter(object => !['Text', 'Image'].includes(object.type)) },
-        { duration: sample.duration, fps, target: 'software', legacyAssPath: noText, preserveInputClock: nativeSceneClock, normalizeFrameClock: cfrSceneClock, roundCoordinates: nativeSceneClock || cudaSceneCoordinates });
+        { duration: sample.duration, fps, target: 'software', legacyAssPath: noText, preserveInputClock: nativeClock, normalizeFrameClock, roundCoordinates });
       const at = Math.round(sample.time * fps) / fps;
       try {
         const pixels = await verifySceneOutputFrame({ runJob: (...args) => runFfmpegJob(this.ffmpegPath, ...args),
           sourcePath: cleanPath, outputPath, referenceScript: reference.filterScriptPath, cleanScript: clean.filterScriptPath,
           sourceStart: startTime + sample.start, time: at, outputTime: sample.start + at,
-          graph: sampleGraph, directory, prefix, onChild, ffmpegPath: this.ffmpegPath, textMask: true });
+          graph: sampleGraph, directory, prefix, onChild, ffmpegPath: this.ffmpegPath, textMask: true,
+          requireCleanReference: nativeClock || Boolean(clock) });
         results.push({ sample, pixels });
+        referenceRetries = null;
       } catch (error) {
         if (isCancelled?.() || error?.code === 'BR2K_MEDIA_CANCELLED') {
           error.code = 'BR2K_MEDIA_CANCELLED';
           throw error;
+        }
+        if (error?.code === 'BR2K_SCENE_REFERENCE_DECODE_FAILED') {
+          referenceRetries ??= await this.findSceneReferenceRetries({ graph, duration, startTime, cleanPath, sample, onChild, isCancelled });
+          if (referenceRetries.length) {
+            this.log('warn', `成片弹幕参考帧解码异常，改用片段 ${referenceRetries[0].outputTime.toFixed(2)} 秒重新验收。`);
+            index--;
+            continue;
+          }
         }
         error.diagnosticDirectory = directory;
         throw error;
@@ -13716,6 +13796,8 @@ try {
     let separateMediaDirectory = false;
     let preserveCompletedOutput = false;
     let completedSceneCheckpoint = null;
+    let chunkVerification = {};
+    let sceneClock = 'software';
     const sceneFontFallbackWarnings = new Map();
     let flushSceneFontFallbackWarnings = () => {};
     const diagnosticContext = {
@@ -14005,7 +14087,7 @@ try {
             let reportedMediaHighWaterSec = Math.max(0, Number(progress.currentTimeSec) || 0);
             const chunkedResult = await this.runChunkedJetsonSceneGraphExport({
               graph, cleanPath: recording.cleanPath, outputPath: temporaryOutputPath, codec: burnCodec, crf: burnCrf,
-              finalOutputPath: outputPath, sharedOutput,
+              finalOutputPath: outputPath, sharedOutput, sourceDurationSec: durationSec,
               fps, width: recording.videoInfo?.width || mediaInfo.videoInfo?.width,
               height: recording.videoInfo?.height || mediaInfo.videoInfo?.height, sourceCodec: decoderInfo.codec,
               sourceFrameRate: mediaInfo.videoInfo?.rFrameRate,
@@ -14032,6 +14114,7 @@ try {
               label: 'Jetson Scene Graph 烧录'
             });
             completedSceneCheckpoint = chunkedResult?.checkpoint || null;
+            chunkVerification = { chunkDurations: chunkedResult?.chunkDurations, chunkClocks: chunkedResult?.chunkClocks };
           } else {
             // Jetson encoders always write a PTS-bearing video-only MKV here;
             // do not hand a bare H.26x elementary stream to the final mux.
@@ -14123,7 +14206,7 @@ try {
               try {
                 progress.avatarCompositeBackend = 'CUDA Scene 纹理合成（nvivafilter）';
                 setExportStage('正在 CUDA 合成 Scene Graph 纹理');
-                await this.runJetsonCudaSceneGraphTranscode({
+                const result = await this.runJetsonCudaSceneGraphTranscode({
                   ...common,
                   graph,
                   cleanPath: recording.cleanPath,
@@ -14147,6 +14230,7 @@ try {
                       normalizeFrameClock: Boolean(decoderInfo.normalizedFps)
                     })
                 });
+                sceneClock = result?.nativeMetrics ? 'native' : 'cuda';
               } catch (error) {
                 const committedNativeRun = nativePreflight?.ok === true && Boolean(nativeDecoderPath);
                 const decision = decideJetsonNativeFailure({
@@ -14195,8 +14279,8 @@ try {
         graph, events: sceneResult.events,
         sceneOptions: { overlayMode, danmakuArea, stylePreset, styleLayout, videoInfo: recording.videoInfo || mediaInfo.videoInfo },
         cleanPath: recording.cleanPath, outputPath: temporaryOutputPath, startTime, duration, fps, directory: sceneDirectory,
-        nativeSceneClock: /NVMM/.test(String(progress.activePipeline?.sceneRenderer || '')),
-        cudaSceneCoordinates: /CUDA Scene/.test(String(progress.activePipeline?.sceneRenderer || '')),
+        ...chunkVerification, nativeSceneClock: sceneClock === 'native',
+        cudaSceneCoordinates: sceneClock !== 'software',
         cfrSceneClock: Boolean(decoderInfo.normalizedFps),
         onChild: child => { this.exportProcess = child; if (child && this.exportCancelRequested) requestFfmpegStop(child, { graceful: false, timeoutMs: 1500 }); },
         isCancelled: () => this.exportCancelRequested, onStage: setExportStage

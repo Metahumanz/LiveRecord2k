@@ -51,7 +51,8 @@ function compareSceneTextPixels(actual, reference, clean, graph, time, textMask 
 }
 
 async function verifySceneOutputFrame({ runJob, sourcePath, outputPath, referenceScript, cleanScript,
-  sourceStart, time, outputTime = time, graph, directory, prefix = 'preflight', onChild, ffmpegPath, textMask = false }) {
+  sourceStart, time, outputTime = time, graph, directory, prefix = 'preflight', onChild, ffmpegPath, textMask = false,
+  requireCleanReference = false }) {
   const outputInfo = await probeMediaFileInfo(ffmpegPath, outputPath);
   const outputTimeline = await probeMediaClipTimelineInfo(ffmpegPath, outputPath, 0, 2, outputInfo, { packetSampleDurationSec: 1 });
   // Input seeking is relative to the container origin, which can be audio's
@@ -63,11 +64,35 @@ async function verifySceneOutputFrame({ runJob, sourcePath, outputPath, referenc
   const muxOffset = videoOrigin - containerOrigin;
   const snapshot = async (input, at, name, script = '', frames = 1) => {
     const target = path.join(directory, `${prefix}-${name}.rgb`);
-    const args = ['-hide_banner', '-loglevel', 'error', '-y', '-ss', String(script ? sourceStart : at), '-i', input];
+    const strict = requireCleanReference && Boolean(script);
+    const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+    if (strict) args.push('-xerror');
+    args.push('-ss', String(script ? sourceStart : at), '-i', input);
     if (script) args.push('-filter_complex_threads', '1', '-filter_complex_script', script, '-map', '[vout]', '-ss', String(at));
     else args.push('-map', '0:v:0');
+    // Rawvideo's default CFR mode can duplicate the first muxed VFR frame,
+    // hiding the actual neighboring frames from the pixel comparison.
+    if (frames > 1) args.push('-fps_mode', 'passthrough');
     args.push('-frames:v', String(frames), '-pix_fmt', 'rgb24', '-f', 'rawvideo', target);
-    await runJob(args, () => {}, { onChild });
+    let decodeError = '';
+    let failure;
+    try {
+      await runJob(args, (stderr) => {
+        if (strict) {
+          decodeError = stderr.split(/\r?\n/).find(line =>
+            /Could not find ref with POC|Error submitting packet to decoder|Error while decoding/i.test(line)) || decodeError;
+        }
+      }, { onChild });
+    } catch (error) {
+      if (!decodeError || error.ffmpegSignal) throw error;
+      failure = error;
+    }
+    if (decodeError) {
+      const invalid = new Error(`弹幕验收参考帧解码失败（源片 ${(sourceStart + at).toFixed(3)} 秒）：${decodeError}`, { cause: failure });
+      invalid.code = 'BR2K_SCENE_REFERENCE_DECODE_FAILED';
+      invalid.diagnosticDirectory = directory;
+      throw invalid;
+    }
     return fs.readFile(target);
   };
   // Keep bounded sequential decoding; do not allocate three 1440p decoders

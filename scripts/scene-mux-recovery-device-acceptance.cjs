@@ -94,7 +94,13 @@ async function main() {
       chunkDurations: [requestedDuration], codec: burnedInfo.videoInfo.codec || 'hevc',
       sourceCodec: sourceInfo.videoInfo.codec || 'hevc', startTime: 0, duration: requestedDuration,
       outputContainer: 'mp4', leadingAudioPaddingSec: 0, includeAudio: true, copyAudio: true,
-      sourceSize: sourceStat.size, sourceMtimeMs: sourceStat.mtimeMs, chunkSizes: [chunkStat.size] };
+      sourceSize: sourceStat.size, sourceMtimeMs: sourceStat.mtimeMs, chunkSizes: [chunkStat.size],
+      verification: { fps: sourceInfo.videoInfo.fps, sourceDurationSec: sourceInfo.durationSec,
+        chunkClocks: [process.env.BR2K_ACCEPT_SCENE_CLOCK || 'native'], sceneOptions: {
+          videoInfo: sourceInfo.videoInfo, stylePreset: process.env.BR2K_ACCEPT_STYLE_PRESET || 'current',
+          overlayMode: process.env.BR2K_ACCEPT_OVERLAY_MODE || 'danmaku-gift',
+          danmakuArea: process.env.BR2K_ACCEPT_DANMAKU_AREA || 'quarter'
+        } } };
     await fs.writeFile(path.join(recoveryDir, id), JSON.stringify(recovery));
     const app = new LiveRecordService();
     app.settings.outputDir = root;

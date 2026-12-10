@@ -123,12 +123,13 @@ async function openSceneChunkCheckpoint({ root, cleanPath, finalOutputPath, grap
         completedSeconds: retained.reduce((sum, chunk) => sum + chunk.duration, 0),
         contiguousSeconds: endOfPrefix(), missingWindows: pendingChunks.length > 0 };
     },
-    async append(file, duration, sha256) {
+    async append(file, duration, sha256, sceneClock) {
       if (!safePath(file)) throw new Error('烧录分段不在可恢复工作目录内。');
       const stat = await fs.lstat(file);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1024) throw new Error('烧录分段文件无效。');
       const start = endOfPrefix();
-      chunks.push({ path: file, duration, size: stat.size, sha256: sha256 || await digestFile(file, isCancelled) });
+      chunks.push({ path: file, duration, size: stat.size, sha256: sha256 || await digestFile(file, isCancelled),
+        ...(sceneClock ? { sceneClock } : {}) });
       const reused = pendingChunks.findIndex(item => Math.abs(item.start - start) < 0.001 && item.chunk.path === file);
       if (reused >= 0) pendingChunks.splice(reused, 1);
       await save();

@@ -88,6 +88,30 @@ function selectSceneSample(graph, duration) {
   throw error;
 }
 
+const SCENE_REFERENCE_RETRY_RADIUS_SEC = 30;
+
+function selectSceneReferenceRetrySamples(graph, duration, failedSample, keyframes = []) {
+  const candidates = new Map();
+  const failedKeyframe = keyframes.findLast(keyframe => keyframe <= failedSample.start + 0.002) ??
+    (keyframes[0] <= failedSample.start + 0.1 ? keyframes[0] : undefined);
+  for (const object of graph.objects) {
+    const sample = sampleSceneObject(graph, object, duration);
+    if (!sample || Math.abs(sample.outputTime - failedSample.outputTime) > SCENE_REFERENCE_RETRY_RADIUS_SEC) continue;
+    const keyframe = keyframes.findLast(time => time <= sample.outputTime - 1 &&
+      time >= sample.outputTime - SCENE_REFERENCE_RETRY_RADIUS_SEC);
+    if (keyframe !== undefined && keyframe === failedKeyframe) continue;
+    const start = keyframe === undefined ? Math.max(0, sample.outputTime - 2) : Math.max(0, keyframe);
+    if (Math.abs(start - failedSample.start) < (keyframe === undefined ? 4.5 : 0.001)) continue;
+    const retry = { ...sample, start, duration: Math.min(Math.max(10, sample.outputTime - start + 1), duration - start),
+      time: sample.outputTime - start };
+    const distance = Math.abs(retry.outputTime - failedSample.outputTime);
+    // Try distinct GOPs first when the source supplies keyframe timestamps.
+    const key = keyframe ?? Math.floor(start / 4.5);
+    if (!candidates.has(key) || distance < candidates.get(key).distance) candidates.set(key, { retry, distance });
+  }
+  return [...candidates.values()].sort((a, b) => a.distance - b.distance).slice(0, 3).map(value => value.retry);
+}
+
 function classifyDecodeFailure(error) {
   const detail = `${error?.ffmpegStderr || ''}\n${error?.message || ''}`;
   if (/CUDA_ERROR_OUT_OF_MEMORY|out of memory|cannot allocate memory|bad_alloc|resource temporarily unavailable/i.test(detail)) {
@@ -116,4 +140,5 @@ function selectDistributedSceneSamples(graph, duration) {
 }
 
 module.exports = { LEGACY_PRESETS, MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS, MAX_SEGMENT_SECONDS, AUTO_LONG_BURN_SECONDS,
-  selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples, classifyDecodeFailure };
+  selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples,
+  selectSceneReferenceRetrySamples, SCENE_REFERENCE_RETRY_RADIUS_SEC, classifyDecodeFailure };
