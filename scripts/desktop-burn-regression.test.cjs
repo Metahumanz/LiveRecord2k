@@ -412,14 +412,13 @@ test('direct scrolling glyphs match the canonical texture path through motion an
   text.animations.push({ type: 'Fade', start: 0.3, end: 1.3, from: 0, to: 1 });
   try {
     const scripts = [];
-    for (const [name, directText, rgba] of [['reference', false, false], ['direct', true, false], ['rgba', true, true]]) {
+    for (const directText of [false, true]) {
       const rendered = createSceneFilterScript(graph, { target: 'software', duration: 5, fps: 30, directText });
       if (directText) assert.doesNotMatch(rendered.script, /scene_text_image_/);
-      const file = path.join(directory, `${name}.filter`);
-      await fs.writeFile(file, rgba ? rendered.script.replace('format=yuv420p[scene_base_0]', 'format=rgba[scene_base_0]') : rendered.script);
+      const file = path.join(directory, `${directText}.filter`);
+      await fs.writeFile(file, rendered.script);
       scripts.push(file);
     }
-    const outcome = [];
     for (const at of [1, 1.6, 2.2]) {
       const images = [];
       for (let index = 0; index < scripts.length; index++) {
@@ -448,26 +447,10 @@ test('direct scrolling glyphs match the canonical texture path through motion an
         clean[i] = 32; clean[i + 1] = 48; clean[i + 2] = 64;
       }
       if (at >= 1.6) {
-        const result = images.slice(1).map((image) => {
-          const candidates = [];
-          for (let dy = -2; dy <= 2; dy++) {
-            for (let dx = -2; dx <= 2; dx++) {
-              const shifted = Buffer.from(clean);
-              for (let y = 2; y < 90; y++) {
-                const start = (y * 1280 + 2) * 3;
-                const offset = ((y + dy) * 1280 + 2 + dx) * 3;
-                image.copy(shifted, start, offset, offset + 1276 * 3);
-              }
-              candidates.push({ dx, dy, ...compareSceneTextPixels(shifted, images[0], clean, graph, at, true) });
-            }
-          }
-          return { exact: compareSceneTextPixels(image, images[0], clean, graph, at, true),
-            best: candidates.sort((a, b) => b.matchedRatio - a.matchedRatio)[0] };
-        });
-        outcome.push({ at, direct: result[0], rgba: result[1] });
+        const pixels = compareSceneTextPixels(images[1], images[0], clean, graph, at, true);
+        assert.ok(pixels.ok, `滚动字形在 ${at}s 的像素比对失败：${JSON.stringify(pixels)}`);
       }
     }
-    assert.ok(outcome.every(result => result.direct.exact.ok), JSON.stringify(outcome));
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
