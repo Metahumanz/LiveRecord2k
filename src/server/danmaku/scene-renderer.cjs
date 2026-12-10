@@ -412,7 +412,8 @@ function directTextFilter(previous, output, object) {
     ':borderw=' + ff(style.strokeWidth) + ':bordercolor=' + rgbaColor(style.stroke || '#000000', 1) +
     ':shadowx=' + ff(shadow.offsetX) + ':shadowy=' + ff(shadow.offsetY) +
     ':shadowcolor=' + rgbaColor(shadow.color || '#000000', number(shadow.opacity, 0)) +
-    ":x='" + motionExpression(object, 'x') + "':y='" + motionExpression(object, 'y') +
+    // Match the texture overlay's integer placement before drawtext shapes the glyphs.
+    ":x='trunc(" + motionExpression(object, 'x') + ")':y='trunc(" + motionExpression(object, 'y') + ")" +
     "':alpha='" + fadeExpression(object) + "':enable='" + objectEnable(object) + "'[" + output + ']';
 }
 
