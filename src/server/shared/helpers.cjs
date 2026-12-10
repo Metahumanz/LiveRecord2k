@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { validateRemoteUrl } = require('./security.cjs');
 const { ffmpegEnvironment } = require('../recording/fontconfig.cjs');
+const { appendHardwareDecodeInputArgs, formatFfmpegSeconds } = require('../recording/ffmpeg.cjs');
 const { scanFullMedia } = require('../recording/media-full-scan.cjs');
 
 let ffmpegStatic = null;
@@ -884,9 +885,14 @@ function getJetsonSelfTestSamplePath(sourceCodec, options = {}) {
   }) || '';
 }
 
-async function testFfmpegHardwareDecoder(ffmpegPath, accelerator, inputPath, options = {}) {
+async function testFfmpegHardwareDecoder(ffmpegPath, accelerator, inputPath) {
   try {
-    const inputArgs = options.directDecoder ? ['-c:v', accelerator] : ['-hwaccel', accelerator];
+    const cuda = accelerator === 'cuda';
+    const inputArgs = [];
+    appendHardwareDecodeInputArgs(inputArgs, accelerator, { cudaOutput: cuda });
+    // Require a device frame so FFmpeg cannot pass the CUDA probe by falling back to CPU.
+    const scale = 'scale=320:180,format=yuv420p';
+    const filter = cuda ? `hwdownload,format=nv12|p010le,${scale}` : scale;
     const result = await runCapturedProcess(
       ffmpegPath,
       [
@@ -899,7 +905,7 @@ async function testFfmpegHardwareDecoder(ffmpegPath, accelerator, inputPath, opt
         '-frames:v',
         '1',
         '-vf',
-        'scale=320:180,format=yuv420p',
+        filter,
         '-an',
         '-f',
         'null',
@@ -934,9 +940,7 @@ async function detectFfmpegHardwareDecoders(ffmpegPath, options = {}) {
   for (const candidate of candidates) {
     for (const { codec, samplePath } of sourceProfiles) {
       if (candidate.codec && candidate.codec !== codec) continue;
-      const result = await testFfmpegHardwareDecoder(ffmpegPath, candidate.value, samplePath, {
-        directDecoder: Boolean(candidate.directDecoder)
-      });
+      const result = await testFfmpegHardwareDecoder(ffmpegPath, candidate.value, samplePath);
       if (result.ok) {
         supported.push({
           value: candidate.value,
@@ -1136,43 +1140,51 @@ function parseFfmpegFilterNames(output) {
   return names;
 }
 
-async function detectVideoAdapters() {
-  if (process.platform === 'linux') {
-    const adapters = [];
-    const entries = await fsp.readdir('/sys/class/drm', { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (!/^card\d+$/.test(entry.name)) continue;
-      const deviceRoot = path.join('/sys/class/drm', entry.name, 'device');
-      const [vendorId, uevent] = await Promise.all([
-        fsp.readFile(path.join(deviceRoot, 'vendor'), 'utf8').catch(() => ''),
-        fsp.readFile(path.join(deviceRoot, 'uevent'), 'utf8').catch(() => '')
-      ]);
-      const label = `${entry.name} ${vendorId.trim()} ${uevent}`.trim();
-      const vendor = detectVideoAdapterVendor(label);
-      if (vendor !== 'unknown') adapters.push({ name: label.split(/\r?\n/)[0], vendor });
-    }
-    if (!adapters.some((adapter) => adapter.vendor === 'nvidia')) {
-      const result = await runCapturedProcess(
-        'nvidia-smi',
-        ['--query-gpu=name', '--format=csv,noheader'],
-        { timeoutMs: 3000, maxOutputBytes: 32 * 1024 }
-      );
-      if (result.status === 0) {
-        for (const name of String(result.stdout || '').split(/\r?\n/).map((value) => value.trim()).filter(Boolean)) {
-          adapters.push({ name, vendor: 'nvidia' });
-        }
+async function detectVideoAdapters({ platform = process.platform, runProcess = runCapturedProcess } = {}) {
+  if (platform !== 'win32' && platform !== 'linux') return [];
+  const adapters = platform === 'win32' ? await detectWindowsVideoAdapters(runProcess) : await detectLinuxVideoAdapters();
+  // CIM can be unavailable or omit an adapter. NVIDIA's driver query lets the
+  // existing FFmpeg probes test the hardware in either case.
+  if (!hasVideoAdapterVendor(adapters, 'nvidia')) {
+    const result = await runProcess(
+      'nvidia-smi',
+      ['--query-gpu=name', '--format=csv,noheader'],
+      { timeoutMs: 3000, maxOutputBytes: 32 * 1024 }
+    );
+    if (result.status === 0) {
+      for (const line of String(result.stdout || '').split(/\r?\n/)) {
+        const name = line.trim();
+        if (name && name !== 'No devices were found') adapters.push({ name, vendor: 'nvidia' });
       }
     }
-    return Array.from(new Map(adapters.map((adapter) => [`${adapter.vendor}:${adapter.name}`, adapter])).values());
   }
-  if (process.platform !== 'win32') {
-    return [];
+  if (platform === 'win32') return adapters;
+  return Array.from(new Map(adapters.map((adapter) => [`${adapter.vendor}:${adapter.name}`, adapter])).values());
+}
+
+async function detectLinuxVideoAdapters() {
+  const adapters = [];
+  const entries = await fsp.readdir('/sys/class/drm', { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!/^card\d+$/.test(entry.name)) continue;
+    const deviceRoot = path.join('/sys/class/drm', entry.name, 'device');
+    const [vendorId, uevent] = await Promise.all([
+      fsp.readFile(path.join(deviceRoot, 'vendor'), 'utf8').catch(() => ''),
+      fsp.readFile(path.join(deviceRoot, 'uevent'), 'utf8').catch(() => '')
+    ]);
+    const label = `${entry.name} ${vendorId.trim()} ${uevent}`.trim();
+    const vendor = detectVideoAdapterVendor(label);
+    if (vendor !== 'unknown') adapters.push({ name: label.split(/\r?\n/)[0], vendor });
   }
+  return adapters;
+}
+
+async function detectWindowsVideoAdapters(runProcess) {
   const command =
     'Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,PNPDeviceID | ConvertTo-Json -Compress';
   for (const shell of ['powershell.exe', 'pwsh.exe']) {
     try {
-      const result = await runCapturedProcess(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
+      const result = await runProcess(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
         timeoutMs: 8000,
         maxOutputBytes: 128 * 1024
       });
@@ -1565,11 +1577,6 @@ function parseTimeInput(value) {
     parts.unshift(0);
   }
   return parts[0] * 3600 + parts[1] * 60 + parts[2];
-}
-
-function formatFfmpegSeconds(value) {
-  const safe = Math.max(0, Number(value) || 0);
-  return safe.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
 }
 
 function runFfmpegJob(ffmpegPath, args, onStderr, options = {}) {

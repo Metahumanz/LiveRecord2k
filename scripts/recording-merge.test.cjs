@@ -637,8 +637,26 @@ test('chunk concat directives retain the caller supplied source-time windows', a
     const content = await fsp.readFile(concatPath, 'utf8');
     assert.equal(
       content,
-      "file 'C:/temp/first.mkv'\nduration 60\nfile 'C:/temp/second.mkv'\nduration 12.346\n"
+      "file 'C:/temp/first.mkv'\nduration 60\nfile 'C:/temp/second.mkv'\nduration 12.34567\n"
     );
+  } finally {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('long fractional-rate concat does not accumulate millisecond error at every boundary', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-concat-long-clock-'));
+  const concatPath = path.join(tempDir, 'chunks.ffconcat');
+  const fps = 59.94;
+  const frames = [...Array(713).fill(1198), 648];
+  const durations = frames.map((count) => count / fps);
+  try {
+    await writeConcatFile(concatPath, frames.map((_, index) => `chunk-${index}.mkv`), { durations });
+    const content = await fsp.readFile(concatPath, 'utf8');
+    const windows = Array.from(content.matchAll(/^duration (\d+(?:\.\d+)?)$/gm), (match) => Number(match[1]));
+    assert.equal(windows.length, frames.length);
+    const total = windows.reduce((sum, window) => sum + window, 0);
+    assert.ok(Math.abs(total - 854822 / fps) < 0.001, `concat duration drifted to ${total}s`);
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true });
   }

@@ -1446,7 +1446,7 @@ class LiveRecordService {
       );
       this.log(
         'success',
-        `桌面 NVIDIA CUDA 已通过真实自检：${desktopCuda.decoder ? 'CUDA 硬解、' : ''}${desktopCuda.compositor || 'overlay_cuda'} 合成、${desktopCuda.encoder}。${desktopCudaSceneProduction.ok ? 'ASS 金标准视觉门禁通过；桌面旧样式当前保留 ASS 兼容合成与 NVENC 编码。' : `完整 CUDA Scene 尚未准入：${desktopCudaSceneProduction.reason}`}`
+        `桌面 NVIDIA CUDA 已通过真实自检：${desktopCuda.decoder ? 'CUDA 硬解、' : ''}${desktopCuda.compositor || 'overlay_cuda'} 合成、${desktopCuda.encoder}。${desktopCudaSceneProduction.ok ? '视觉一致性通过，正式 NVENC 导出会优先使用 CUDA 合成。' : `正式 CUDA 合成尚未准入：${desktopCudaSceneProduction.reason}`}`
       );
     } else if (process.platform !== 'linux' || process.arch !== 'arm64') {
       this.log('info', `桌面 NVIDIA CUDA 合成链未启用：${desktopCuda?.reason || '尚未完成自检。'}`);
@@ -1537,6 +1537,7 @@ class LiveRecordService {
     await fsp.writeFile(temporaryPath, JSON.stringify(report, null, 2), 'utf8');
     await fsp.rename(temporaryPath, this.cudaSceneConformanceReportPath);
     this.applyDesktopCudaConformanceReport(report, { cached: false });
+    await this.refreshAccelerationDiagnostics();
     this.emitState();
     return report;
   }
@@ -11562,7 +11563,13 @@ try {
               onStderr,
               onChild: (child) => this.burnSessions.set(room.id, child),
               onFallback: onDecoderFallback,
+              onRenderer: (renderer) => {
+                progress.activePipeline.sceneRenderer = renderer;
+                progress.avatarCompositeBackend = renderer;
+                this.markRoomDirty(room.id);
+              },
               onStage: (stage) => { progress.stageLabel = stage; this.markRoomDirty(room.id); },
+              onPhase: (phase) => { setFfmpegJobPhase(progress, phase); this.markRoomDirty(room.id); },
               onProgress: (seconds) => { if (updateFfmpegJobProgress(progress, `out_time_us=${Math.round(seconds * 1e6)}`)) this.markRoomDirty(room.id); },
               onDiagnostics: (result) => { progress.sceneVerification = result; },
               isCancelled: () => this.burnCancelRequests.has(room.id)
@@ -13714,7 +13721,7 @@ try {
     const diagnosticContext = {
       decoder: decoderInfo,
       encoder: burnCodec,
-      scene: { stylePreset, overlayMode, startTime, duration },
+      scene: { stylePreset, overlayMode, danmakuArea, styleLayout, crf: burnCrf, container: outputContainer, startTime, duration },
       pipeline: null,
       preflight: null,
       ptsBridge: null,
@@ -13767,10 +13774,10 @@ try {
           clipEventCount: prepareAssEvents(sceneResult.events, { overlayMode, startTime, endTime }).length,
           objectCount: graph.objects.length, renderer: policy.renderer };
         diagnosticContext.scene = { ...diagnosticContext.scene, ...counts };
-        this.log('info', `桌面烧录：原始事件 ${counts.originalEventCount}，范围内事件 ${counts.clipEventCount}，Scene 对象 ${counts.objectCount}，渲染器 ${policy.renderer}，编码器 ${burnCodec}；CUDA 门禁 ${policy.cudaAdmission.ok ? '通过（旧样式保留 ASS）' : policy.cudaAdmission.reason}。`);
+        this.log('info', `桌面烧录：原始事件 ${counts.originalEventCount}，范围内事件 ${counts.clipEventCount}，Scene 对象 ${counts.objectCount}，渲染器 ${policy.renderer}，编码器 ${burnCodec}；CUDA 门禁 ${policy.cudaAdmission.ok ? '通过' : policy.cudaAdmission.reason}。`);
         progress.avatarCompositeBackend = policy.renderer;
         this.setProgressPipeline(progress, { decoder: decoderInfo, sceneRenderer: policy.renderer, encoder: burnCodec });
-        await runDesktopSceneExport({
+        const desktopResult = await runDesktopSceneExport({
           graph, events: sceneResult.events, cleanPath: recording.cleanPath, outputPath: temporaryOutputPath,
           startTime, duration, fps, codec: burnCodec, crf: burnCrf, container: outputContainer,
           directory: sceneDirectory, policy, decoder: decoderInfo, includeAudio: Boolean(mediaInfo.audioInfo),
@@ -13782,16 +13789,26 @@ try {
           onStderr: (line) => {
             if (this.exportProgress?.id === progress.id && updateFfmpegJobProgress(progress, line)) this.emitState('mediaJob');
             for (const entry of String(line).split(/\r?\n/)) {
-              if (/error|failed|invalid/i.test(entry)) sceneWarnings.write(compactLogLine(entry));
+              if (/error|failed|invalid|CUDA 解码上下文重建/i.test(entry)) sceneWarnings.write(compactLogLine(entry));
             }
           },
           onChild: (child) => { this.exportProcess = child; },
+          onRenderer: (renderer) => {
+            diagnosticContext.scene.renderer = renderer;
+            progress.activePipeline.sceneRenderer = renderer;
+            progress.avatarCompositeBackend = renderer;
+            this.emitState('mediaJob');
+          },
           onStage: setExportStage,
-          onProgress: (seconds) => updateFfmpegJobProgress(progress, `out_time_us=${Math.round(seconds * 1e6)}`),
+          onPhase: setExportPhase,
+          onProgress: (seconds) => {
+            if (updateFfmpegJobProgress(progress, `out_time_us=${Math.round(seconds * 1e6)}`)) this.emitState('mediaJob');
+          },
           onDiagnostics: (result) => { diagnosticContext.preflight = result; progress.sceneVerification = result; },
           onFallback: () => this.setProgressDecoder(progress, { value: 'software', label: 'CPU', kind: 'software' }),
           isCancelled: () => this.exportCancelRequested
         });
+        diagnosticContext.finalTextVerification = desktopResult.distributedPixels;
       } else {
         const createLegacyAss = () => this.writeLegacySceneCompatibilityAss(
           path.join(sceneDirectory, 'scene.legacy.ass'),
@@ -14174,7 +14191,7 @@ try {
       if (outputAssessment.frameBoundaryToleranceApplied) {
         this.log('info', `Scene 成片低帧率尾部验收通过：视频 ${outputTiming.videoPresentationDurationSec.toFixed(3)}s，音频 ${outputTiming.audioDurationSec.toFixed(3)}s，目标 ${duration.toFixed(3)}s；尾差 ${Math.round(outputTiming.avDeltaSec * 1000)}ms 在一帧与 AAC 包边界内。`);
       }
-      diagnosticContext.finalTextVerification = await this.verifyFinalSceneTextOutput({
+      diagnosticContext.finalTextVerification ||= await this.verifyFinalSceneTextOutput({
         graph, events: sceneResult.events,
         sceneOptions: { overlayMode, danmakuArea, stylePreset, styleLayout, videoInfo: recording.videoInfo || mediaInfo.videoInfo },
         cleanPath: recording.cleanPath, outputPath: temporaryOutputPath, startTime, duration, fps, directory: sceneDirectory,

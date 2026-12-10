@@ -13,10 +13,10 @@ const { ffmpegEnvironment } = require('../recording/fontconfig.cjs');
 const { runCapturedProcess } = require('../shared/helpers.cjs');
 const { createAss } = require('./ass.cjs');
 const { buildSceneGraph } = require('./scene-graph.cjs');
-const { writeSceneFilterScript } = require('./scene-renderer.cjs');
+const { DESKTOP_CUDA_FILTER_THREADS, writeSceneFilterScript } = require('./scene-renderer.cjs');
 const {
   CUDA_SCENE_CONFORMANCE_VERSION,
-  CUDA_SCENE_CONFORMANCE_PRESETS,
+  DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS,
   CUDA_SCENE_CONFORMANCE_LEADS,
   CUDA_SCENE_CONFORMANCE_COVERAGE,
   CUDA_SCENE_MAX_MEAN_ABS_RGB,
@@ -25,10 +25,10 @@ const {
 
 const CANVAS = { width: 640, height: 360, fps: 60 };
 const DURATION = 2;
-const DESKTOP_RENDERER_REVISION = 'ass-alpha-v3';
+const DESKTOP_RENDERER_REVISION = 'scene-texture-v3';
 const SAMPLE_TIMES = [0.9, 1.6];
 const EVENTS = [
-  { type: 'danmaku', time: 0.25, uid: 1, user: '普通观众', text: 'CUDA 与 ASS 的基准弹幕正文', color: 0xffffff },
+  { type: 'danmaku', time: 0.25, uid: 1, user: '普通观众', text: "基准弹幕 don't: 100%", color: 0xffffff },
   { type: 'superchat', time: 0.75, duration: 5, uid: 2, user: '头像用户', text: '圆角、阴影、淡入淡出和移动的基准醒目留言。', price: 30 },
   { type: 'gift', time: 1.5, duration: 5, uid: 3, user: '礼物用户', giftName: '测试礼物', count: 3, price: 1 }
 ];
@@ -76,7 +76,8 @@ async function render(runProcess, ffmpeg, inputDuration, scriptPath, output, cud
   const args = ['-hide_banner', '-loglevel', 'error', '-y'];
   if (cuda) args.push('-init_hw_device', 'cuda=br2k_scene_cuda:0', '-filter_hw_device', 'br2k_scene_cuda');
   args.push('-f', 'lavfi', '-i', `color=c=0x1F2937:s=${CANVAS.width}x${CANVAS.height}:r=${CANVAS.fps}:d=${inputDuration}`);
-  args.push('-filter_complex_threads', '1', '-filter_complex_script', scriptPath, '-map', '[vout]', '-an', '-c:v', 'hevc_nvenc', '-preset', 'p5', '-cq', '20', '-b:v', '0', output);
+  args.push('-filter_complex_threads', String(cuda ? DESKTOP_CUDA_FILTER_THREADS : 1),
+    '-filter_complex_script', scriptPath, '-map', '[vout]', '-an', '-c:v', 'hevc_nvenc', '-preset', 'p5', '-cq', '20', '-b:v', '0', output);
   await runProcess(ffmpeg, args);
 }
 
@@ -152,7 +153,7 @@ async function runDesktopCudaSceneConformance(options = {}) {
     const emotePath = path.join(directory, 'wide-emote.png');
     await runProcess(ffmpeg, ['-v','error','-y','-f','lavfi','-i','color=c=0xff5577:s=200x60','-frames:v','1',emotePath]);
     const emojiAssets = { 'https://i0.hdslb.com/bfs/emote/conformance-wide.png': { filePath: emotePath } };
-    for (const preset of CUDA_SCENE_CONFORMANCE_PRESETS) {
+    for (const preset of DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS) {
       for (const leadingVideoPaddingSec of CUDA_SCENE_CONFORMANCE_LEADS) {
         const id = `${preset}-${String(leadingVideoPaddingSec).replace('.', '_')}`;
         const totalDuration = DURATION + leadingVideoPaddingSec;
@@ -163,14 +164,15 @@ async function runDesktopCudaSceneConformance(options = {}) {
         };
         for (const scenario of SCENARIOS) {
           const scenarioId = `${id}-${scenario.id}`;
-          const assPath = path.join(directory, `${scenarioId}.ass`);
-          await fs.writeFile(assPath, createAss(scenario.events, { stylePreset: preset, overlayMode: 'danmaku-gift', videoInfo: CANVAS, renderEmojiImages: true, emojiAssets }), 'utf8');
+          const assPath = preset === 'current' ? '' : path.join(directory, `${scenarioId}.ass`);
+          if (assPath) await fs.writeFile(assPath, createAss(scenario.events, { stylePreset: preset, overlayMode: 'danmaku-gift', videoInfo: CANVAS, renderEmojiImages: true, emojiAssets }), 'utf8');
           const scene = buildSceneGraph(scenario.events, { stylePreset: preset, overlayMode: 'danmaku-gift', videoInfo: CANVAS, durationSec: DURATION, emojiAssets });
           const baseline = await writeSceneFilterScript(path.join(directory, `${scenarioId}.ass.filter`), scene, {
             duration: DURATION, outputDuration: totalDuration, leadingVideoPaddingSec, fps: CANVAS.fps, target: 'software', legacyAssPath: assPath
           });
           const cuda = await writeSceneFilterScript(path.join(directory, `${scenarioId}.cuda.filter`), scene, {
-            duration: DURATION, outputDuration: totalDuration, leadingVideoPaddingSec, fps: CANVAS.fps, target: 'cuda', cudaInput: false, legacyAssPath: assPath
+            duration: DURATION, outputDuration: totalDuration, leadingVideoPaddingSec, fps: CANVAS.fps,
+            target: 'cuda', desktopCudaTexture: true, legacyAssPath: assPath
           });
           const baselineVideo = path.join(directory, `${scenarioId}.ass.mp4`);
           const cudaVideo = path.join(directory, `${scenarioId}.cuda.mp4`);
@@ -189,13 +191,13 @@ async function runDesktopCudaSceneConformance(options = {}) {
           for (const key of scenario.coverage) entry.coverage[key] = true;
         }
         entry.passed = entry.metrics.meanAbsRgb <= CUDA_SCENE_MAX_MEAN_ABS_RGB && entry.metrics.changedRatio <= CUDA_SCENE_MAX_CHANGED_RATIO;
-        if (!entry.passed) entry.reason = 'ASS 与桌面 CUDA Scene 像素差异超限。';
+        if (!entry.passed) entry.reason = 'CPU 参考与桌面 CUDA Scene 像素差异超限。';
         report.cases.push(entry);
         if (typeof options.onCase === 'function') await options.onCase(entry);
       }
     }
     report.passed = report.cases.every((entry) => entry.passed);
-    report.reason = report.passed ? '' : '至少一组 ASS vs 桌面 CUDA Scene 像素一致性测试未通过。';
+    report.reason = report.passed ? '' : '至少一组 CPU 参考与桌面 CUDA Scene 像素一致性测试未通过。';
     return report;
   } catch (error) {
     report.reason = String(error?.message || error);

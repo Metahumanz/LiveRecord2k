@@ -8,8 +8,9 @@ const path = require('node:path');
 const { LiveRecordService } = require('../src/server/app/service.cjs');
 const { buildSceneGraph, clipSceneGraph, readSceneCacheEvents, sceneCacheRecord } = require('../src/server/danmaku/scene-graph.cjs');
 const { createSceneFilterScript } = require('../src/server/danmaku/scene-renderer.cjs');
-const { selectDesktopScenePath, planDesktopSceneSegments, filterLayerCount, selectSceneSample, classifyDecodeFailure } = require('../src/server/danmaku/desktop-scene-policy.cjs');
-const { canUseDesktopCudaSceneProduction, DESKTOP_CUDA_REPORT_MAX_AGE_MS, CUDA_SCENE_CONFORMANCE_VERSION } = require('../src/server/danmaku/gpu-scene-conformance.cjs');
+const { selectDesktopScenePath, planDesktopSceneSegments, filterLayerCount, selectSceneSample, classifyDecodeFailure, MAX_DESKTOP_CUDA_FILTER_LAYERS } = require('../src/server/danmaku/desktop-scene-policy.cjs');
+const { canUseDesktopCudaSceneProduction, DESKTOP_CUDA_REPORT_MAX_AGE_MS, CUDA_SCENE_CONFORMANCE_VERSION,
+  DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS } = require('../src/server/danmaku/gpu-scene-conformance.cjs');
 const { compareSceneTextPixels } = require('../src/server/danmaku/scene-output-verifier.cjs');
 const { ffmpegEnvironment } = require('../src/server/recording/fontconfig.cjs');
 const { runFfmpegJob, runCapturedProcess } = require('../src/server/shared/helpers.cjs');
@@ -38,15 +39,41 @@ test('software composition with NVENC reserves CPU as well as encoder resources'
   assert.equal(jetson.resources.includes('cpuEncode'), false);
 });
 
+test('the desktop CUDA texture covers moving and scaled objects on even rows', () => {
+  const graph = buildSceneGraph([{ type: 'danmaku', time: 0, text: '移动弹幕' }],
+    { stylePreset: 'current', videoInfo: { width: 640, height: 360 }, durationSec: 2 });
+  const text = graph.objects.find(({ type }) => type === 'Text');
+  text.frame = { ...text.frame, y: 101, height: 30 };
+  text.animations = [
+    { type: 'Move', start: 0, end: 1, from: { x: 0, y: 89 }, to: { x: 40, y: 151 } },
+    { type: 'Scale', start: 0, end: 1, from: { x: 1, y: 1 }, to: { x: 2, y: 2 } }
+  ];
+  text.style.shadow = null;
+  const options = { duration: 2, target: 'cuda', desktopCudaTexture: true };
+  const layer = createSceneFilterScript(graph, options);
+  assert.match(layer.script, /color=c=black@0\.0:s=640x132:/);
+  assert.match(layer.script, /overlay_cuda=x=0:y=84:/);
+  const empty = createSceneFilterScript({ ...graph, objects: [] }, options);
+  assert.doesNotMatch(empty.script, /overlay_cuda|desktop_cuda_texture/);
+  assert.match(empty.script, /\[vout\]/);
+});
+
 test('desktop admission rejects old, future and missing environment reports at the final gate', () => {
   const now = Date.now();
   const capability = { available: true, backend: 'cuda-ffmpeg', environmentFingerprint: 'machine' };
   const report = { version: CUDA_SCENE_CONFORMANCE_VERSION, backend: 'cuda-ffmpeg', passed: true, executedAt: now,
-    environmentFingerprint: 'machine', cases: ['h5-card', 'bubble', 'minimal'].flatMap((preset) => [0, 1.019].map((leadingVideoPaddingSec) => ({
+    environmentFingerprint: 'machine', cases: DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS.flatMap((preset) => [0, 1.019].map((leadingVideoPaddingSec) => ({
       preset, leadingVideoPaddingSec, passed: true, metrics: { meanAbsRgb: 0, changedRatio: 0 },
       coverage: Object.fromEntries(['danmaku', 'avatar', 'superchat', 'gift', 'roundedCorners', 'shadow', 'move', 'fade', 'emoji', 'wideEmote'].map((key) => [key, true]))
     }))) };
   assert.equal(canUseDesktopCudaSceneProduction(capability, report, { now }).ok, true);
+  const verified = { ...capability, visualConformance: report };
+  for (const preset of DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS) {
+    assert.equal(selectDesktopScenePath('hevc_nvenc', preset, verified).target, 'cuda');
+    assert.equal(selectDesktopScenePath('libx265', preset, verified).target, 'software');
+  }
+  const legacyReport = { ...report, cases: report.cases.filter(({ preset }) => preset !== 'current') };
+  assert.equal(canUseDesktopCudaSceneProduction(capability, legacyReport, { now }).ok, false);
   for (const changes of [{ executedAt: now - DESKTOP_CUDA_REPORT_MAX_AGE_MS - 1 }, { executedAt: now + 61_000 },
     { executedAt: 0 }, { executedAt: 'invalid' }, { environmentFingerprint: 'old-machine' }]) {
     assert.equal(canUseDesktopCudaSceneProduction(capability, { ...report, ...changes }, { now }).ok, false);
@@ -77,6 +104,9 @@ test('unrenderable single-frame density fails before allocating an FFmpeg graph'
   const graph = buildSceneGraph([{ type: 'danmaku', time: 0, text: '资源上限' }], { stylePreset: 'current' });
   graph.objects = Array.from({ length: 129 }, (_, index) => ({ ...graph.objects[0], id: 'dense-' + index, start: 0, end: 1 }));
   assert.throws(() => planDesktopSceneSegments(graph, 1, 30), { code: 'BR2K_SCENE_RESOURCE_LIMIT' });
+  assert.deepEqual(planDesktopSceneSegments(graph, 1, 30, { maxLayers: MAX_DESKTOP_CUDA_FILTER_LAYERS }),
+    [{ start: 0, end: 1, frames: 30, duration: 1 }]);
+  assert.equal(filterLayerCount(graph), 129);
 });
 
 test('empty or out-of-range captured events cannot pass a burn sample gate', () => {
@@ -232,7 +262,25 @@ test('segmented output keeps the source video clock when the first video frame f
       runJob: (args, stderr, options) => runFfmpegJob(ffmpeg, args, stderr, options),
       runFallback: service.runFfmpegWithHardwareDecodeFallback.bind(service)
     };
-    const report = await runDesktopSceneExport(jobOptions);
+    const phases = [];
+    const finalReferenceSeeks = [];
+    const report = await runDesktopSceneExport({ ...jobOptions,
+      onPhase: (phase) => phases.push(phase),
+      runJob: (args, stderr, options) => {
+        if (args.some(arg => arg.endsWith('final-reference.filter'))) {
+          finalReferenceSeeks.push(Number(args[args.indexOf('-ss') + 1]));
+        }
+        if (args.at(-1).endsWith('joined.mkv')) {
+          assert.ok(!args.includes('-progress'), '拼接进度不会覆盖已经完成的渲染进度');
+        }
+        return jobOptions.runJob(args, stderr, options);
+      }
+    });
+    assert.ok(report.sample.start > 0, '预检窗口从首个分段的中间开始');
+    assert.deepEqual(finalReferenceSeeks, [0], '成片抽检从实际渲染分段的起点取参考帧');
+    assert.equal(report.distributedPixels.length, 1);
+    assert.equal(report.finalPixels.ok, true);
+    assert.deepEqual(phases, ['render', 'mux', 'verify']);
     assert.ok(report.leadingVideoPaddingSec > 0.9);
     assert.equal(report.segmentCount, 2);
     for (const at of [2, 20.5]) {
@@ -301,7 +349,7 @@ test('direct scrolling glyphs match the canonical texture path through motion an
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-direct-text-regression-'));
   const ffmpeg = require('ffmpeg-static');
   const graph = buildSceneGraph([
-    { type: 'danmaku', time: 0.3, text: '中文弹幕 ABC ♡' },
+    { type: 'danmaku', time: 0.3, text: "中文弹幕 don't: h=99, 100% %{pts} \\ ♡" },
     { type: 'danmaku', time: 0.8, text: '移动测试 123' }
   ], { stylePreset: 'current', videoInfo: { width: 1280, height: 720 }, durationSec: 5 });
   const text = graph.objects.find((object) => object.type === 'Text');
@@ -319,9 +367,13 @@ test('direct scrolling glyphs match the canonical texture path through motion an
       const images = [];
       for (let index = 0; index < scripts.length; index++) {
         const raw = path.join(directory, `${index}-${at}.rgb`);
+        let diagnostics = '';
         await runFfmpegJob(ffmpeg, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'color=0x203040:s=1280x720:r=30:d=5',
           '-filter_complex_script', scripts[index], '-map', '[vout]', '-filter_complex_threads', '1',
-          '-ss', String(at), '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', raw]);
+          '-ss', String(at), '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', raw], (stderr) => {
+          diagnostics += stderr;
+        });
+        assert.doesNotMatch(diagnostics, /Stray %|not known|Error applying option/);
         images.push(await fs.readFile(raw));
       }
       assert.equal(images[0].length, images[1].length);

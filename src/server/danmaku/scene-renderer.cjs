@@ -1,7 +1,10 @@
 'use strict';
 
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const { assertSceneGraph, evaluateSceneObject } = require('./scene-graph.cjs');
+
+const DESKTOP_CUDA_FILTER_THREADS = Math.min(4, os.availableParallelism());
 
 // Emit a filter graph over clean video using the preview's object/time
 // evaluator. Frozen legacy presets may supply an ASS compatibility layer;
@@ -22,13 +25,10 @@ function quoteFilter(value) {
 }
 
 function quoteText(value) {
-  return String(value || '')
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/:/g, '\\:')
-    .replace(/,/g, '\\,')
-    .replace(/%/g, '\\%')
-    .replace(/\r?\n/g, '\\n');
+  // drawtext parses the option value after the filter graph parser removes
+  // its quotes. Escape the option first, then quote it for the graph parser.
+  const option = String(value || '').replace(/\r\n?/g, '\n').replace(/[\\':\s]/g, '\\$&');
+  return "'" + option.replace(/'/g, "'\\''") + "'";
 }
 
 function rgbaColor(color, opacity) {
@@ -211,12 +211,23 @@ function objectShapeFilter(object, label, duration, fps, options) {
   const blurred = blur > 0 ? ',boxblur=lr=' + ff(blur) + ':lp=1:cr=' + ff(blur) + ':cp=1:ar=' + ff(blur) + ':ap=1' : '';
   const start = Math.max(0, number(object.start));
   const life = Math.max(0.001, Math.min(duration, number(object.end, duration)) - start);
-  return 'color=c=' + color + ':s=' + width + 'x' + height + ':r=' + Math.max(1, number(fps, 30)) + ':d=' + ff(life) +
+  const initial = 'color=c=' + color + ':s=' + width + 'x' + height + ':r=' + Math.max(1, number(fps, 30)) + ':d=' + ff(life);
+  if (source.staticTexture && roundedMask) {
+    // The rounded alpha mask is static. Apply it to one frame and retain
+    // the existing per-frame scale, fade and blur on the repeated texture.
+    return initial + ',trim=end_frame=1,format=rgba' + roundedMask + repeatTexture(life, start) +
+      dynamicScaleFilter(object) + fadeFilters(object) + padded + blurred + '[' + label + ']';
+  }
+  return initial +
     ',setpts=PTS-STARTPTS+' + ff(start) + '/TB' +
     ',format=rgba' + roundedMask + dynamicScaleFilter(object) + fadeFilters(object) + padded + blurred + '[' + label + ']';
 }
 
-function avatarFilter(object, label, duration, fps = 30) {
+function repeatTexture(life, start, rate = '') {
+  return ',loop=loop=-1:size=1:start=0' + rate + ',trim=duration=' + ff(life) + ',setpts=PTS-STARTPTS+' + ff(start) + '/TB';
+}
+
+function avatarFilter(object, label, duration, fps = 30, staticTexture = false) {
   const width = Math.max(2, Math.ceil(number(object.frame && object.frame.width, 1)));
   const height = Math.max(2, Math.ceil(number(object.frame && object.frame.height, 1)));
   const path = object.asset && object.asset.path;
@@ -227,7 +238,8 @@ function avatarFilter(object, label, duration, fps = 30) {
       }),
       label,
       duration,
-      30
+      30,
+      { staticTexture }
     );
   }
   const radius = Math.min(width, height) / 2;
@@ -246,8 +258,14 @@ function avatarFilter(object, label, duration, fps = 30) {
   const imageScale = object.type === 'Image' && object.props?.objectFit === 'contain'
     ? ',scale=' + width + ':' + height + ':force_original_aspect_ratio=decrease,format=rgba,pad=' + width + ':' + height + ':(ow-iw)/2:(oh-ih)/2:color=black@0'
     : ',scale=' + width + ':' + height;
-  return "movie='" + quoteFilter(path) + "',loop=loop=-1:size=1:start=0" + imageRate + ',trim=duration=' + ff(life) +
-    ',setpts=PTS-STARTPTS+' + ff(start) + '/TB' + imageScale + ',format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=' + "'" + alpha + "',colorchannelmixer=aa=" + ff(opacity) + fadeFilters(object) + dynamicScaleFilter(object) + '[' + label + ']';
+  const input = "movie='" + quoteFilter(path) + "'";
+  const prepareImage = imageScale + ',format=rgba';
+  const mask = ",geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a='" + alpha + "',colorchannelmixer=aa=" + ff(opacity);
+  const frames = repeatTexture(life, start, imageRate);
+  const texture = staticTexture
+    ? input + ',trim=end_frame=1' + prepareImage + (object.type === 'Image' && clip ? frames + mask : mask + frames)
+    : input + frames + prepareImage + mask;
+  return texture + fadeFilters(object) + dynamicScaleFilter(object) + '[' + label + ']';
 }
 
 function overlayShape(previous, imageLabel, output, object, offset) {
@@ -358,7 +376,7 @@ function textFontOptions(props) {
     quoteFilter(family + (number(props.fontWeight, 400) >= 600 ? ':style=Bold' : ':style=Regular')) + "'";
 }
 
-function textLayerFilter(object, label, duration, fps) {
+function textLayerFilter(object, label, duration, fps, staticTexture = false) {
   const props = object.props || {};
   const style = object.style || {};
   const shadow = style.shadow || {};
@@ -372,13 +390,16 @@ function textLayerFilter(object, label, duration, fps) {
   const height = Math.max(2, Math.ceil(number(object.frame && object.frame.height, fontSize * 1.3)));
   const start = Math.max(0, number(object.start));
   const life = Math.max(0.001, Math.min(duration, number(object.end, duration)) - start);
-  return 'color=c=black@0.0:s=' + width + 'x' + height + ':r=' + Math.max(1, number(fps, 30)) + ':d=' + ff(life) +
-    ',setpts=PTS-STARTPTS+' + ff(start) + '/TB' +
-    ",format=rgba,drawtext=" + fontOptions + ":text='" + text + "':fontsize=" + ff(fontSize) +
+  const input = 'color=c=black@0.0:s=' + width + 'x' + height + ':r=' + Math.max(1, number(fps, 30)) + ':d=' + ff(life);
+  const draw = ",format=rgba,drawtext=" + fontOptions + ':text=' + text + ':expansion=none:fontsize=' + ff(fontSize) +
     ':fontcolor=' + fill + ':borderw=' + ff(style.strokeWidth) + ':bordercolor=' + stroke +
     ':shadowx=' + ff(shadow.offsetX) + ':shadowy=' + ff(shadow.offsetY) +
     ':shadowcolor=' + rgbaColor(shadow.color || '#000000', number(shadow.opacity, 0)) +
-    ":x=0:y=0:alpha='" + alpha + "'" + dynamicScaleFilter(object) + '[' + label + ']';
+    ":x=0:y=0:alpha='" + alpha + "'";
+  const texture = staticTexture && Number.isFinite(Number(alpha))
+    ? input + ',trim=end_frame=1' + draw + repeatTexture(life, start)
+    : input + ',setpts=PTS-STARTPTS+' + ff(start) + '/TB' + draw;
+  return texture + dynamicScaleFilter(object) + '[' + label + ']';
 }
 
 function directTextFilter(previous, output, object) {
@@ -386,7 +407,7 @@ function directTextFilter(previous, output, object) {
   const style = object.style || {};
   const shadow = style.shadow || {};
   return '[' + previous + "]drawtext=" + textFontOptions(props) +
-    ":text='" + quoteText(props.text || '') + "':fontsize=" + ff(props.fontSize || 20) +
+    ':text=' + quoteText(props.text || '') + ':expansion=none:fontsize=' + ff(props.fontSize || 20) +
     ':fontcolor=' + rgbaColor(style.fill || '#ffffff', 1) +
     ':borderw=' + ff(style.strokeWidth) + ':bordercolor=' + rgbaColor(style.stroke || '#000000', 1) +
     ':shadowx=' + ff(shadow.offsetX) + ':shadowy=' + ff(shadow.offsetY) +
@@ -400,6 +421,51 @@ function canDrawTextDirectly(object) {
     !(object.animations || []).some((animation) => animation.type === 'Scale');
 }
 
+function desktopCudaVideoFilters({ width, height, fps, outputDuration, lead, cudaInput, normalizeFrameClock }) {
+  const clock = 'settb=AVTB,setpts=PTS-STARTPTS';
+  const cfr = normalizeFrameClock ? ',fps=fps=' + ff(fps) + ':round=near' : '';
+  if (lead > 0.0005) {
+    return [
+      '[0:v]' + clock + ',format=yuv420p[desktop_cuda_source]',
+      'color=c=black:s=' + width + 'x' + height + ':r=' + ff(fps) + ':d=' + ff(lead) + ',format=yuv420p[desktop_cuda_lead]',
+      '[desktop_cuda_lead][desktop_cuda_source]concat=n=2:v=1:a=0,trim=duration=' + ff(outputDuration) +
+        ',setpts=PTS-STARTPTS' + cfr + ',hwupload[desktop_cuda_video]'
+    ];
+  }
+  const format = cudaInput ? ',scale_cuda=format=yuv420p:passthrough=0' : ',scale=' + width + ':' + height + ',format=yuv420p,hwupload';
+  return ['[0:v]' + clock + cfr + format + '[desktop_cuda_video]'];
+}
+
+function desktopTextureRows(objects, canvasHeight) {
+  let first = canvasHeight;
+  let last = 0;
+  for (const object of objects) {
+    const y = number(object.frame?.y);
+    let minY = y;
+    let maxY = y;
+    let scale = 1;
+    for (const animation of object.animations) {
+      if (animation.type === 'Move') {
+        const from = number(animation.from?.y, y);
+        const to = number(animation.to?.y, y);
+        minY = Math.min(minY, from, to);
+        maxY = Math.max(maxY, from, to);
+      }
+      if (animation.type === 'Scale') scale = Math.max(scale, number(animation.from?.y, 1), number(animation.to?.y, 1));
+    }
+    const height = Math.max(2, Math.ceil(number(object.frame?.height, number(object.props?.fontSize, 20) * 1.3))) * scale;
+    const shadow = objectShadow(object);
+    const padding = shadow ? Math.max(1, Math.ceil(shadow.blur * 2)) : 0;
+    first = Math.min(first, minY + Math.min(0, (shadow?.offsetY || 0) - padding));
+    last = Math.max(last, maxY + height + Math.max(0, (shadow?.offsetY || 0) + padding));
+  }
+  // Align to the YUV420 chroma grid and leave transparent rows at the edge
+  // so cropping cannot affect the colour conversion of visible pixels.
+  const top = Math.max(0, Math.min(canvasHeight - 2, Math.floor((first - 4) / 2) * 2));
+  const bottom = Math.min(canvasHeight, Math.max(top + 2, Math.ceil((last + 4) / 2) * 2));
+  return { top, height: bottom - top };
+}
+
 function createSceneFilterScriptBase(scene, options) {
   const source = options || {};
   const plan = createSceneRenderPlan(scene, source);
@@ -410,8 +476,13 @@ function createSceneFilterScriptBase(scene, options) {
   const canvasWidth = Math.max(2, Math.floor(number(plan.canvas?.width, 2) / 2) * 2);
   const canvasHeight = Math.max(2, Math.floor(number(plan.canvas?.height, 2) / 2) * 2);
   const legacyAssPath = String(source.legacyAssPath || '').trim();
-  const cudaTarget = plan.target === 'cuda' && !legacyAssPath;
+  const desktopCuda = plan.target === 'cuda' && source.desktopCudaTexture === true;
+  const cudaTarget = plan.target === 'cuda' && !legacyAssPath && !desktopCuda;
   const cudaAssTextureTarget = plan.target === 'cuda' && Boolean(legacyAssPath);
+  const desktopBase = desktopCuda ? desktopCudaVideoFilters({
+    width: canvasWidth, height: canvasHeight, fps, outputDuration, lead: leadingVideoPaddingSec,
+    cudaInput: source.cudaInput === true, normalizeFrameClock: source.normalizeFrameClock
+  }) : null;
   // Desktop FFmpeg cannot rasterise a matching CJK glyph on CUDA. For the
   // frozen legacy presets, rasterise the established ASS semantics into one
   // transparent Scene texture, then keep decoded video, texture upload,
@@ -423,7 +494,7 @@ function createSceneFilterScriptBase(scene, options) {
     const inputBase = source.cudaInput === true
       ? '[0:v]settb=AVTB,setpts=PTS-STARTPTS[scene_cuda_source]'
       : '[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,hwupload_cuda[scene_cuda_source]';
-    const base = leadingVideoPaddingSec > 0.0005
+    const base = desktopBase || (leadingVideoPaddingSec > 0.0005
       ? [
           inputBase,
           'color=c=black:s=' + canvasWidth + 'x' + canvasHeight + ':r=' + ff(fps) + ':d=' + lead +
@@ -431,11 +502,13 @@ function createSceneFilterScriptBase(scene, options) {
           '[scene_cuda_lead][scene_cuda_source]concat=n=2:v=1:a=0,trim=duration=' + ff(outputDuration) +
             ',setpts=PTS-STARTPTS[scene_cuda_base]'
         ]
-      : [inputBase.replace('[scene_cuda_source]', '[scene_cuda_base]')];
+      : [inputBase.replace('[scene_cuda_source]', '[scene_cuda_base]')]);
+    const video = desktopCuda ? 'desktop_cuda_video' : 'scene_cuda_base';
+    const upload = desktopCuda ? 'hwupload' : 'hwupload_cuda';
     base.push(
       'color=c=black@0.0:s=' + canvasWidth + 'x' + canvasHeight + ':r=' + ff(fps) + ':d=' + ff(outputDuration) +
-        ',format=rgba,settb=AVTB,setpts=PTS-STARTPTS+' + lead + "/TB,ass=filename='" + quoteFilter(legacyAssPath) + "':alpha=1,format=yuva420p,hwupload_cuda[scene_cuda_ass]",
-      '[scene_cuda_base][scene_cuda_ass]overlay_cuda=x=0:y=0:eof_action=pass:repeatlast=0[ vout ]'.replace('[ vout ]', '[vout]')
+        ',format=rgba,settb=AVTB,setpts=PTS-STARTPTS+' + lead + "/TB,ass=filename='" + quoteFilter(legacyAssPath) + "':alpha=1,format=yuva420p," + upload + '[scene_cuda_ass]',
+      '[' + video + '][scene_cuda_ass]overlay_cuda=x=0:y=0:eof_action=pass:repeatlast=0[vout]'
     );
     return { plan, script: base.join(';\n') + '\n', renderer: 'cuda-ass-texture-compatibility' };
   }
@@ -490,7 +563,17 @@ function createSceneFilterScriptBase(scene, options) {
   // Resetting only the reference's first picture loses that lead (21 ms on
   // a real 4K merge) and moves scrolling glyphs by more than a whole glyph edge.
   const inputClock = source.preserveInputClock === true ? 'setpts=PTS' : 'setpts=PTS-STARTPTS';
-  const filters = leadingVideoPaddingSec > 0.0005
+  if (desktopBase && !plan.objects.length) {
+    return { plan, script: desktopBase.join(';\n').replace(/\[desktop_cuda_video\]$/, '[vout]') + '\n' };
+  }
+  // Keep CPU glyph/asset work on a transparent canvas. Upload one Scene
+  // texture per frame, covering only rows touched by this segment's objects.
+  const texture = desktopBase ? desktopTextureRows(plan.objects, canvasHeight) : null;
+  const textureOffsetY = -(texture?.top || 0);
+  const filters = desktopBase ? [...desktopBase,
+    'color=c=black@0.0:s=' + canvasWidth + 'x' + texture.height + ':r=' + ff(fps) + ':d=' + ff(outputDuration) +
+      ',format=rgba,settb=AVTB[scene_base_0]'
+  ] : leadingVideoPaddingSec > 0.0005
     ? [
         '[0:v]settb=AVTB,setpts=PTS-STARTPTS' + (cudaTarget ? uploadBase : softwareFormat) + '[scene_source_0]',
         'color=c=black:s=' + canvasWidth + 'x' + canvasHeight + ':r=' + ff(fps) + ':d=' + ff(leadingVideoPaddingSec) +
@@ -531,9 +614,9 @@ function createSceneFilterScriptBase(scene, options) {
         const image = 'scene_text_image_' + index;
         const cpuImage = cudaTarget ? image + '_cpu' : image;
         const output = 'scene_text_' + index;
-        filters.push(textLayerFilter(variant, cpuImage, outputDuration, fps));
+        filters.push(textLayerFilter(variant, cpuImage, outputDuration, fps, desktopCuda));
         if (cudaTarget) filters.push(uploadCudaLayer(cpuImage, image, variant));
-        filters.push(cudaTarget ? overlayCudaShape(previous, image, output, variant) : overlayShape(previous, image, output, variant, { roundCoordinates: source.roundCoordinates }));
+        filters.push(cudaTarget ? overlayCudaShape(previous, image, output, variant) : overlayShape(previous, image, output, variant, { y: textureOffsetY, roundCoordinates: source.roundCoordinates }));
         previous = output;
         index += 1;
         flushCudaBatch();
@@ -547,11 +630,11 @@ function createSceneFilterScriptBase(scene, options) {
       const shadowCpuImage = cudaTarget ? shadowImage + '_cpu' : shadowImage;
       const shadowOutput = 'scene_shadow_' + index;
       const padding = Math.max(1, Math.ceil(shadow.blur * 2));
-      filters.push(objectShapeFilter(shadowShapeObject(object, shadow), shadowCpuImage, outputDuration, fps, { padding, blur: shadow.blur }));
+      filters.push(objectShapeFilter(shadowShapeObject(object, shadow), shadowCpuImage, outputDuration, fps, { padding, blur: shadow.blur, staticTexture: desktopCuda }));
       if (cudaTarget) filters.push(uploadCudaLayer(shadowCpuImage, shadowImage, object));
       filters.push(cudaTarget
         ? overlayCudaShape(previous, shadowImage, shadowOutput, object, { x: shadow.offsetX - padding, y: shadow.offsetY - padding })
-        : overlayShape(previous, shadowImage, shadowOutput, object, { x: shadow.offsetX - padding, y: shadow.offsetY - padding, roundCoordinates: source.roundCoordinates }));
+        : overlayShape(previous, shadowImage, shadowOutput, object, { x: shadow.offsetX - padding, y: shadow.offsetY - padding + textureOffsetY, roundCoordinates: source.roundCoordinates }));
       previous = shadowOutput;
       index += 1;
       flushCudaBatch();
@@ -559,14 +642,21 @@ function createSceneFilterScriptBase(scene, options) {
     const image = 'scene_image_' + index;
     const cpuImage = cudaTarget ? image + '_cpu' : image;
     const output = 'scene_layer_' + index;
-    filters.push(['Avatar', 'Image'].includes(object.type) ? avatarFilter(object, cpuImage, outputDuration, fps) : objectShapeFilter(object, cpuImage, outputDuration, fps));
+    filters.push(['Avatar', 'Image'].includes(object.type)
+      ? avatarFilter(object, cpuImage, outputDuration, fps, desktopCuda)
+      : objectShapeFilter(object, cpuImage, outputDuration, fps, { staticTexture: desktopCuda }));
     if (cudaTarget) filters.push(uploadCudaLayer(cpuImage, image, object));
-    filters.push(cudaTarget ? overlayCudaShape(previous, image, output, object) : overlayShape(previous, image, output, object, { roundCoordinates: source.roundCoordinates }));
+    filters.push(cudaTarget ? overlayCudaShape(previous, image, output, object) : overlayShape(previous, image, output, object, { y: textureOffsetY, roundCoordinates: source.roundCoordinates }));
     previous = output;
     index += 1;
     flushCudaBatch();
   }
-  filters.push(cudaTarget ? '[' + previous + ']null[vout]' : '[' + previous + ']format=yuv420p[vout]');
+  if (desktopCuda) {
+    filters.push('[' + previous + ']format=yuva420p,hwupload[desktop_cuda_texture]',
+      '[desktop_cuda_video][desktop_cuda_texture]overlay_cuda=x=0:y=' + texture.top + ':eof_action=pass:repeatlast=0[vout]');
+  } else {
+    filters.push(cudaTarget ? '[' + previous + ']null[vout]' : '[' + previous + ']format=yuv420p[vout]');
+  }
   return {
     plan,
     script: filters.join(';\n') + '\n'
@@ -609,6 +699,7 @@ function evaluateRenderPlan(plan, time) {
 }
 
 module.exports = {
+  DESKTOP_CUDA_FILTER_THREADS,
   quoteFilter,
   quoteText,
   rgbaColor,

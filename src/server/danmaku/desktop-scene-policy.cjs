@@ -6,18 +6,23 @@ const { clipSceneGraph, evaluateSceneObject } = require('./scene-graph.cjs');
 const LEGACY_PRESETS = new Set(['h5-card', 'bubble', 'minimal']);
 const MAX_SEGMENT_SECONDS = 20;
 const MAX_FILTER_LAYERS = 128;
+// The desktop texture compositor uploads one surface per frame regardless
+// of the number of CPU layers. Allow denser windows on this bounded path.
+const MAX_DESKTOP_CUDA_FILTER_LAYERS = 160;
 const AUTO_LONG_BURN_SECONDS = 300;
 
 function selectDesktopScenePath(codec, preset, capability) {
   const admission = canUseDesktopCudaSceneProduction(capability, capability?.visualConformance,
     { environmentFingerprint: capability?.environmentFingerprint });
-  // Recover the proven legacy path while retaining independently selected
-  // NVENC. The existing visual report covers only legacy presets; it cannot
-  // authorize a different preset or a per-object CUDA filter topology.
+  const legacy = LEGACY_PRESETS.has(preset);
+  const softwareRenderer = legacy ? 'libass-legacy-compatibility' : 'desktop-scene-segmented';
+  const useCuda = /^(?:h264|hevc)_nvenc$/.test(codec) && admission.ok;
   return {
-    target: 'software',
-    renderer: LEGACY_PRESETS.has(preset) ? 'libass-legacy-compatibility' : 'desktop-scene-segmented',
-    segmented: !LEGACY_PRESETS.has(preset),
+    target: useCuda ? 'cuda' : 'software',
+    renderer: useCuda ? (legacy ? 'cuda-ass-texture-compatibility' : 'cuda-scene-texture') : softwareRenderer,
+    softwareRenderer,
+    legacy,
+    segmented: !legacy,
     encoder: codec,
     cudaAdmission: admission
   };
@@ -107,5 +112,5 @@ function selectDistributedSceneSamples(graph, duration) {
   return [...selected.values()].sort((a, b) => a.outputTime - b.outputTime);
 }
 
-module.exports = { LEGACY_PRESETS, MAX_FILTER_LAYERS, MAX_SEGMENT_SECONDS, AUTO_LONG_BURN_SECONDS,
+module.exports = { LEGACY_PRESETS, MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS, MAX_SEGMENT_SECONDS, AUTO_LONG_BURN_SECONDS,
   selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples, classifyDecodeFailure };
