@@ -13,7 +13,7 @@ const { canUseDesktopCudaSceneProduction, DESKTOP_CUDA_REPORT_MAX_AGE_MS, CUDA_S
   DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS } = require('../src/server/danmaku/gpu-scene-conformance.cjs');
 const { compareSceneTextPixels } = require('../src/server/danmaku/scene-output-verifier.cjs');
 const { ffmpegEnvironment } = require('../src/server/recording/fontconfig.cjs');
-const { runFfmpegJob, runCapturedProcess } = require('../src/server/shared/helpers.cjs');
+const { runFfmpegJob, runCapturedProcess, probeMediaFileInfo } = require('../src/server/shared/helpers.cjs');
 const { runDesktopSceneExport } = require('../src/server/danmaku/desktop-scene-export.cjs');
 
 test('NVENC and an unavailable/stale CUDA gate never construct a CUDA desktop scene', () => {
@@ -107,6 +107,62 @@ test('unrenderable single-frame density fails before allocating an FFmpeg graph'
   assert.deepEqual(planDesktopSceneSegments(graph, 1, 30, { maxLayers: MAX_DESKTOP_CUDA_FILTER_LAYERS }),
     [{ start: 0, end: 1, frames: 30, duration: 1 }]);
   assert.equal(filterLayerCount(graph), 129);
+});
+
+test('dense legacy gifts fall back to verified ASS composition when the CUDA sample exceeds its layer limit', async () => {
+  const duration = 12;
+  const videoInfo = { width: 640, height: 360, fps: 30 };
+  const sceneOptions = { stylePreset: 'bubble', overlayMode: 'danmaku-gift', videoInfo };
+  const events = Array.from({ length: 100 }, (_, index) => ({
+    type: 'gift', time: 0.2 + index * 0.075, uid: index + 1, user: `观众 ${index}`, giftName: '小花', count: 1
+  }));
+  const graph = clipSceneGraph(buildSceneGraph(events, sceneOptions), 0, duration, { shiftTime: true });
+  const sample = selectSceneSample(graph, duration);
+  const sampleGraph = clipSceneGraph(graph, sample.start, sample.start + sample.duration, { shiftTime: true });
+  assert.ok(filterLayerCount(sampleGraph) > MAX_DESKTOP_CUDA_FILTER_LAYERS, 'fixture must exceed the CUDA preflight budget');
+  assert.equal(filterLayerCount(sampleGraph, { legacyAss: true }), 0, 'libass renders the gift layout without per-object overlays');
+  const image = { type: 'Image', start: 0, end: 1 };
+  assert.equal(filterLayerCount({ objects: [...sampleGraph.objects, image] }, { legacyAss: true }), 1);
+
+  const codec = process.env.BR2K_DESKTOP_CUDA_CONFORMANCE === '1' ? 'hevc_nvenc' : 'libx264';
+  const policy = { ...selectDesktopScenePath(codec, 'bubble', null), target: 'cuda', renderer: 'cuda-ass-texture-compatibility' };
+  const service = new LiveRecordService();
+  const ffmpeg = require('ffmpeg-static');
+  service.ffmpegPath = ffmpeg;
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-dense-gift-regression-'));
+  const cleanPath = path.join(directory, 'source.mp4');
+  const outputPath = path.join(directory, 'result.mp4');
+  const renderers = [];
+  const encodeScripts = [];
+  try {
+    await runFfmpegJob(ffmpeg, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'color=0x203040:s=640x360:r=30:d=12',
+      '-c:v', 'libx264', cleanPath]);
+    const result = await runDesktopSceneExport({ graph, events, cleanPath, outputPath, duration, fps: videoInfo.fps,
+      codec, crf: 23, container: 'mp4', directory, policy, decoder: { value: 'software', codec: 'h264' },
+      includeAudio: false, sceneOptions, ffmpegPath: ffmpeg,
+      writeLegacyAss: service.writeLegacySceneCompatibilityAss.bind(service),
+      runJob: (args, stderr, options) => runFfmpegJob(ffmpeg, args, stderr, options),
+      runFallback: async (job) => {
+        const args = job.createArgs('software');
+        assert.equal(args[args.lastIndexOf('-c:v') + 1], codec);
+        const filterPath = args[args.indexOf('-filter_complex_script') + 1];
+        const filter = await fs.readFile(filterPath, 'utf8');
+        assert.match(filter, /ass=filename=/);
+        assert.doesNotMatch(filter, /overlay_cuda/);
+        encodeScripts.push(path.basename(filterPath));
+        return service.runFfmpegWithHardwareDecodeFallback(job);
+      },
+      onRenderer: (renderer) => renderers.push(renderer)
+    });
+    assert.deepEqual(renderers, ['libass-legacy-compatibility']);
+    assert.deepEqual(encodeScripts, ['preflight.filter', 'formal.filter']);
+    assert.match(result.cudaFallbackReason, /160/);
+    assert.equal(result.completedMediaSeconds, duration);
+    assert.equal(result.pixels.ok, true);
+    assert.equal(result.finalPixels.ok, true);
+    const output = await probeMediaFileInfo(ffmpeg, outputPath);
+    assert.ok(Math.abs(output.durationSec - duration) <= 1 / videoInfo.fps);
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
 test('empty or out-of-range captured events cannot pass a burn sample gate', () => {

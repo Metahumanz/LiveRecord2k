@@ -28,9 +28,12 @@ function selectDesktopScenePath(codec, preset, capability) {
   };
 }
 
-function filterLayerCount(graph) {
+function filterLayerCount(graph, { legacyAss = false } = {}) {
   return graph.objects.reduce((total, object) => {
     if (object.render === false || object.end <= object.start) return total;
+    // The ASS filter renders the legacy layout. Only raster emoji use an
+    // additional FFmpeg overlay in the software compatibility path.
+    if (legacyAss) return total + Number(object.type === 'Image');
     if (object.type === 'Text') return total + 1 + (object.props?.textKeyframes?.length || 0);
     return total + (Number(object.style?.shadow?.opacity) > 0 ? 2 : 1);
   }, 0);
@@ -48,7 +51,7 @@ function planDesktopSceneSegments(graph, duration, fps = 30, options = {}) {
     let clipped;
     while (true) {
       clipped = clipSceneGraph(graph, firstFrame / frameRate, lastFrame / frameRate, { shiftTime: true });
-      if (filterLayerCount(clipped) <= limit) break;
+      if (filterLayerCount(clipped, options) <= limit) break;
       if (lastFrame - firstFrame <= 1) {
         const error = new Error(`Scene 单帧滤镜对象超过资源上限 ${limit}，已停止；请降低弹幕密度。`);
         error.code = 'BR2K_SCENE_RESOURCE_LIMIT';

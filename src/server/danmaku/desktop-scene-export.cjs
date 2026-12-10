@@ -70,14 +70,17 @@ async function runDesktopSceneExport(options) {
   // Keep long desktop exports within the same object/time resource budget.
   const softwareSegmented = options.policy.segmented || graph.objects.some(o => o.type === 'Image');
   const policy = { ...options.policy, segmented: softwareSegmented || options.policy.target === 'cuda' };
-  const filterLayerLimit = () => policy.target === 'cuda' ? MAX_DESKTOP_CUDA_FILTER_LAYERS : MAX_FILTER_LAYERS;
+  const legacy = policy.legacy ?? policy.renderer === 'libass-legacy-compatibility';
+  const layerBudget = () => ({
+    maxLayers: policy.target === 'cuda' ? MAX_DESKTOP_CUDA_FILTER_LAYERS : MAX_FILTER_LAYERS,
+    legacyAss: legacy && policy.target === 'software'
+  });
   const checkCancelled = () => {
     if (!isCancelled?.()) return;
     const error = new Error('Scene 烧录已取消。');
     error.code = 'BR2K_MEDIA_CANCELLED';
     throw error;
   };
-  const legacy = policy.legacy ?? policy.renderer === 'libass-legacy-compatibility';
   let sourceMedia;
   const createLayer = async (selectedGraph, name, sourceStart, span) => {
     checkCancelled();
@@ -106,9 +109,9 @@ async function runDesktopSceneExport(options) {
   const fontWarnings = new Set();
   const softwareDecodeWindows = [];
   const encode = async (selectedGraph, sourceStart, span, name, target, audio, frames) => {
-    const maxLayers = filterLayerLimit();
-    if (policy.segmented && filterLayerCount(selectedGraph) > maxLayers) {
-      const error = new Error(`Scene 样本滤镜对象超过资源上限 ${maxLayers}，已停止；请选择较低密度的样本或减少弹幕密度。`);
+    const budget = layerBudget();
+    if (policy.segmented && filterLayerCount(selectedGraph, budget) > budget.maxLayers) {
+      const error = new Error(`Scene 样本滤镜对象超过资源上限 ${budget.maxLayers}；请选择较低密度的样本或减少弹幕密度。`);
       error.code = 'BR2K_SCENE_RESOURCE_LIMIT';
       throw error;
     }
@@ -206,14 +209,18 @@ async function runDesktopSceneExport(options) {
         fontWarnings: [...fontWarnings], leadingVideoPaddingSec: sampleLayer.leadingVideoPaddingSec };
       verification.pixels = await verifySceneOutputFrame({ runJob, sourcePath: cleanPath, outputPath: samplePath, ...filters,
         sourceStart: formatFfmpegSeconds(sampleSourceStart), time: sample.time, graph: sampleGraph, directory, onChild, ffmpegPath, textMask: true });
-      return { verification, filters };
+      checkCancelled();
+      const segments = policy.segmented ? planDesktopSceneSegments(graph, duration, fps, layerBudget()) : null;
+      return { verification, filters, segments };
     };
     let accepted;
     try {
       accepted = await preflight();
     } catch (error) {
       checkCancelled();
-      if (policy.target !== 'cuda' || ['BR2K_MEDIA_CANCELLED', 'BR2K_SCENE_RESOURCE_LIMIT', 'BR2K_FONTCONFIG_FAILED'].includes(error.code)) throw error;
+      // The current Scene style still needs per-object filters on CPU.
+      if (policy.target !== 'cuda' || error.code === 'BR2K_MEDIA_CANCELLED' || error.code === 'BR2K_FONTCONFIG_FAILED' ||
+          (error.code === 'BR2K_SCENE_RESOURCE_LIMIT' && !legacy)) throw error;
       policy.target = 'software';
       policy.renderer = policy.softwareRenderer;
       policy.segmented = softwareSegmented;
@@ -224,14 +231,12 @@ async function runDesktopSceneExport(options) {
       accepted = await preflight();
       accepted.verification.cudaFallbackReason = reason;
     }
-    const { verification, filters } = accepted;
+    const { verification, filters, segments } = accepted;
     onDiagnostics?.(verification);
     checkCancelled();
     onPhase?.('render');
     const chunks = [];
-    let segments;
-    if (policy.segmented) {
-      segments = planDesktopSceneSegments(graph, duration, fps, { maxLayers: filterLayerLimit() });
+    if (segments) {
       verification.segmentCount = segments.length;
       const totalFrames = segments.reduce((sum, segment) => sum + segment.frames, 0);
       verification.frameCount = totalFrames;
