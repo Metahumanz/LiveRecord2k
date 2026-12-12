@@ -152,6 +152,8 @@ const {
   detectJetsonRuntimeIdentity,
   hasVideoAdapterVendor,
   testFfmpegEncoder,
+  BURN_CODEC_CANDIDATES,
+  BURN_CODEC_VALUES,
   testFfmpegAvatarCompositeBackend,
   normalizeBurnCodec,
   normalizeRoomImageMode,
@@ -506,21 +508,6 @@ const EXPORT_PREVIEW_EXTENSIONS = new Set(['.m3u8', '.ts']);
 const CACHE_STATE_FILE = 'cache-state.json';
 const CACHE_STATE_SCHEMA_VERSION = 1;
 const PREVIEW_CACHE_VERSION = 'v1';
-const BURN_CODEC_CANDIDATES = [
-  { value: 'libx265', label: 'H.265 软件编码', kind: 'software' },
-  { value: 'libx264', label: 'H.264 软件编码', kind: 'software' },
-  { value: 'hevc_nvenc', label: 'NVIDIA H.265 硬件编码', kind: 'hardware', vendor: 'nvidia' },
-  { value: 'h264_nvenc', label: 'NVIDIA H.264 硬件编码', kind: 'hardware', vendor: 'nvidia' },
-  { value: 'hevc_qsv', label: 'Intel H.265 硬件编码', kind: 'hardware', vendor: 'intel' },
-  { value: 'h264_qsv', label: 'Intel H.264 硬件编码', kind: 'hardware', vendor: 'intel' },
-  { value: 'hevc_amf', label: 'AMD H.265 硬件编码', kind: 'hardware', vendor: 'amd' },
-  { value: 'h264_amf', label: 'AMD H.264 硬件编码', kind: 'hardware', vendor: 'amd' },
-  { value: 'hevc_v4l2m2m', label: 'V4L2 M2M H.265 硬件编码', kind: 'hardware', vendor: 'nvidia', platform: 'linux', backend: 'v4l2m2m' },
-  { value: 'h264_v4l2m2m', label: 'V4L2 M2M H.264 硬件编码', kind: 'hardware', vendor: 'nvidia', platform: 'linux', backend: 'v4l2m2m' },
-  { value: 'hevc_nvv4l2', label: 'Jetson V4L2 H.265 硬件编码', kind: 'hardware', vendor: 'nvidia', platform: 'linux', backend: 'gstreamer', element: 'nvv4l2h265enc' },
-  { value: 'h264_nvv4l2', label: 'Jetson V4L2 H.264 硬件编码', kind: 'hardware', vendor: 'nvidia', platform: 'linux', backend: 'gstreamer', element: 'nvv4l2h264enc' }
-];
-const BURN_CODEC_VALUES = new Set(BURN_CODEC_CANDIDATES.map((codec) => codec.value));
 // Ownership and mode bits on network and FUSE filesystems are often a view
 // synthesized by their mount driver.  A successful chmod(2) is not a useful
 // signal there (and CIFS commonly rejects it altogether), so those mounts use
@@ -1450,7 +1437,7 @@ class LiveRecordService {
         'success',
         `桌面 NVIDIA CUDA 已通过真实自检：${desktopCuda.decoder ? 'CUDA 硬解、' : ''}${desktopCuda.compositor || 'overlay_cuda'} 合成、${desktopCuda.encoder}。${desktopCudaSceneProduction.ok ? '视觉一致性通过，正式 NVENC 导出会优先使用 CUDA 合成。' : `正式 CUDA 合成尚未准入：${desktopCudaSceneProduction.reason}`}`
       );
-    } else if (process.platform !== 'linux' || process.arch !== 'arm64') {
+    } else if (process.platform !== 'darwin' && (process.platform !== 'linux' || process.arch !== 'arm64')) {
       this.log('info', `桌面 NVIDIA CUDA 合成链未启用：${desktopCuda?.reason || '尚未完成自检。'}`);
     }
     this.emitState();
@@ -1812,7 +1799,9 @@ class LiveRecordService {
       'hevc_qsv',
       'h264_qsv',
       'hevc_amf',
-      'h264_amf'
+      'h264_amf',
+      'hevc_videotoolbox',
+      'h264_videotoolbox'
     ].find((codec) => available.has(codec));
   }
 
@@ -1841,6 +1830,7 @@ class LiveRecordService {
     if (codec.includes('nvenc')) return `NVIDIA NVENC（FFmpeg ${codec}）`;
     if (codec.includes('qsv')) return `Intel QSV（FFmpeg ${codec}）`;
     if (codec.includes('amf')) return `AMD AMF（FFmpeg ${codec}）`;
+    if (codec.endsWith('_videotoolbox')) return `Apple VideoToolbox（FFmpeg ${codec}）`;
     return codecInfo?.kind === 'hardware' ? `硬件编码（FFmpeg ${codec || '未知'}）` : `软件编码（FFmpeg ${codec || '未知'}）`;
   }
 
@@ -1903,7 +1893,8 @@ class LiveRecordService {
     // preserve the source-size render graph.  The lightweight HLS preview
     // remains an FFmpeg pipeline, so do not hand it an encoder name that
     // belongs exclusively to gst-launch.
-    return ['h264_nvenc', 'h264_v4l2m2m', 'h264_qsv', 'h264_amf', 'libx264'].find((codec) => available.has(codec)) || '';
+    return ['h264_nvenc', 'h264_v4l2m2m', 'h264_qsv', 'h264_amf', 'h264_videotoolbox', 'libx264']
+      .find((codec) => available.has(codec)) || '';
   }
 
   getHardwareDecoder(videoInfo, encoderCodec = '') {
@@ -1918,6 +1909,14 @@ class LiveRecordService {
       (decoder) => decoder.codec === sourceCodec
     );
     if (!available.length) return software;
+    const videoToolbox = available.find((decoder) => decoder.value === 'videotoolbox');
+    if (videoToolbox) {
+      const bitDepth = Number(videoInfo?.bitDepth || 8);
+      const maxBitDepth = sourceCodec === 'hevc' ? 10 : 8;
+      if (bitDepth <= maxBitDepth && !/(?:422|444)/.test(String(videoInfo?.pixelFormat || ''))) {
+        return { ...videoToolbox, kind: 'hardware' };
+      }
+    }
     const codec = String(encoderCodec || '');
     const preference = codec.includes('nvv4l2')
       ? [
@@ -15037,10 +15036,10 @@ try {
     const hardwareCandidates = highChroma || bitDepth > 10
       ? []
       : hevc
-      ? ['hevc_nvenc', 'hevc_nvv4l2', 'hevc_v4l2m2m', 'hevc_qsv', 'hevc_amf']
+      ? ['hevc_nvenc', 'hevc_nvv4l2', 'hevc_v4l2m2m', 'hevc_qsv', 'hevc_amf', ...(tenBit ? [] : ['hevc_videotoolbox'])]
       : tenBit
         ? []
-        : ['h264_nvenc', 'h264_nvv4l2', 'h264_v4l2m2m', 'h264_qsv', 'h264_amf'];
+        : ['h264_nvenc', 'h264_nvv4l2', 'h264_v4l2m2m', 'h264_qsv', 'h264_amf', 'h264_videotoolbox'];
     const hardware = hardwareCandidates.find((codec) => available.has(codec)) || '';
     const software = hevc ? 'libx265' : 'libx264';
     const probedSoftware = available.has(software) ? software : '';
@@ -15143,6 +15142,7 @@ try {
       const codecInfo = this.getBurnCodecInfo(codec);
       const decoder = (this.ffmpegCapabilities.hardwareDecoders || [])[0];
       const avatarComposite = this.getAvatarCompositeCapability();
+      const usesVideoToolboxWithCpuRendering = codecInfo.vendor === 'apple' && !avatarComposite;
       const avatarCompositeLabel = avatarComposite?.label || 'GPU 头像合成';
       const startedAt = Date.now();
       this.hardwareSelfTest = {
@@ -15200,24 +15200,28 @@ try {
       const jetsonStages = encoderTest?.stages && typeof encoderTest.stages === 'object' ? encoderTest.stages : undefined;
       const fallbackReason = [
         encoderTest.ok ? '' : `编码自检失败：${encoderTest.reason || '未知原因'}`,
-        avatarTest.ok ? '' : `GPU 头像合成不可用，运行时将使用 CPU：${avatarTest.reason || '未知原因'}`
+        avatarTest.ok || usesVideoToolboxWithCpuRendering ? '' : `GPU 头像合成不可用，运行时将使用 CPU：${avatarTest.reason || '未知原因'}`
       ].filter(Boolean).join('；');
       const encoderPassed = Boolean(encoderTest.ok);
+      const completed = encoderPassed && (avatarTest.ok || usesVideoToolboxWithCpuRendering);
       this.hardwareSelfTest = {
         ...this.hardwareSelfTest,
-        status: encoderPassed ? (avatarTest.ok ? 'completed' : 'degraded') : 'failed',
+        status: completed ? 'completed' : encoderPassed ? 'degraded' : 'failed',
         completedAt: Date.now(),
-        avatarCompositeBackend: avatarTest.ok ? avatarCompositeLabel : 'CPU 头像合成（GPU 自检未通过）',
+        avatarCompositeBackend: avatarTest.ok ? avatarCompositeLabel
+          : usesVideoToolboxWithCpuRendering ? 'CPU 头像合成' : 'CPU 头像合成（GPU 自检未通过）',
         ...(jetsonStages ? { stages: jetsonStages } : {}),
         fallbackReason,
         message: encoderPassed
           ? avatarTest.ok
             ? `硬件编码和 ${avatarCompositeLabel} 自检通过。`
-            : '硬件编码自检通过；GPU 头像合成未通过，将自动使用 CPU 头像合成。'
+            : usesVideoToolboxWithCpuRendering
+              ? 'VideoToolbox 硬件编码自检通过。弹幕和头像由 CPU 渲染。'
+              : '硬件编码自检通过；GPU 头像合成未通过，将自动使用 CPU 头像合成。'
           : '硬件编码自检未通过；不会将此结果伪装为可用硬编。'
       };
       this.log(
-        encoderPassed ? (avatarTest.ok ? 'success' : 'warn') : 'error',
+        completed ? 'success' : encoderPassed ? 'warn' : 'error',
         `硬件加速自检结果：${this.hardwareSelfTest.message} 编码器 ${codec}；实际后端 ${this.hardwareSelfTest.encoderBackend}；头像合成 ${this.hardwareSelfTest.avatarCompositeBackend}${
           fallbackReason ? `；原因：${fallbackReason}` : ''
         }`

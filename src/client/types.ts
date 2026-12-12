@@ -328,8 +328,8 @@ export type FfmpegCodecOption = {
   value: string;
   label: string;
   kind: 'software' | 'hardware';
-  vendor?: 'nvidia' | 'intel' | 'amd';
-  platform?: 'linux' | 'win32';
+  vendor?: 'nvidia' | 'intel' | 'amd' | 'apple';
+  platform?: 'linux' | 'win32' | 'darwin';
   backend?: 'v4l2m2m' | 'gstreamer';
   reason?: string;
 };
@@ -357,7 +357,7 @@ export type FfmpegCapabilities = {
     value: string;
     label: string;
     codec: 'h264' | 'hevc';
-    vendor?: 'nvidia' | 'intel' | 'amd';
+    vendor?: 'nvidia' | 'intel' | 'amd' | 'apple';
   }>;
   videoAdapters: Array<{
     name: string;

@@ -11,8 +11,30 @@ function buildAccelerationDiagnostics(options = {}) {
   const desktop = capabilities.desktopCuda || {};
   const renderer = capabilities.sceneGpuRenderer || {};
   const jetson = options.jetsonRuntime || {};
-  const jetsonPlatform = String(options.platform || process.platform) === 'linux' && String(options.arch || process.arch) === 'arm64';
+  const platform = String(options.platform || process.platform);
+  const arch = String(options.arch || process.arch);
+  const jetsonPlatform = platform === 'linux' && arch === 'arm64';
   const checks = {};
+  const report = { version: 1, generatedAt: Date.now(), platform, arch, appVersion: String(options.appVersion || ''), checks };
+  if (platform === 'darwin') {
+    for (const [codec, label] of [['h264', 'H.264'], ['hevc', 'H.265']]) {
+      const decoder = capabilities.hardwareDecoders?.some((item) => item.value === 'videotoolbox' && item.codec === codec);
+      const encoder = capabilities.burnCodecs?.some((item) => item.value === `${codec}_videotoolbox`);
+      const unavailable = capabilities.unavailableBurnCodecs?.find((item) => item.value === `${codec}_videotoolbox`);
+      checks[`${codec}Decode`] = check(`${codec}Decode`, `VideoToolbox ${label} 硬解`, decoder,
+        decoder ? '' : '硬件解码样片未通过。');
+      checks[`${codec}Encode`] = check(`${codec}Encode`, `VideoToolbox ${label} 硬编`, encoder,
+        encoder ? '' : unavailable?.reason || '硬件编码样片未通过。');
+    }
+    return {
+      ...report,
+      finalCapability: {
+        platform,
+        hardwareDecode: checks.h264Decode.ok || checks.hevcDecode.ok,
+        hardwareEncode: checks.h264Encode.ok || checks.hevcEncode.ok
+      }
+    };
+  }
   if (jetsonPlatform) {
     checks.l4t = check('l4t', 'JetPack/L4T运行环境', Boolean(jetson.l4tRelease), jetson.l4tRelease ? '' : '未读取到 /etc/nv_tegra_release。', jetson);
     checks.cudaDriver = check('cudaDriver', 'CUDA驱动/runtime', Boolean(jetson.cudaDriver), jetson.cudaDriver ? '' : '未读取到设备现有 CUDA 驱动信息。');
@@ -43,20 +65,12 @@ function buildAccelerationDiagnostics(options = {}) {
         compatibleHardwareEncode: checks.nvvidconv.ok && (checks.nvv4l2h264enc.ok || checks.nvv4l2h265enc.ok)
       }
     : {
-        platform: String(options.platform || process.platform),
+        platform,
         desktopCudaScene: checks.desktopCuda.ok,
         cudaComposeNvenc: checks.hwuploadCuda.ok && checks.overlayCuda.ok && checks.nvenc.ok,
         cpuDecodeCudaComposeNvenc: checks.hwuploadCuda.ok && checks.overlayCuda.ok && checks.nvenc.ok
       };
-  return {
-    version: 1,
-    generatedAt: Date.now(),
-    platform: String(options.platform || process.platform),
-    arch: String(options.arch || process.arch),
-    appVersion: String(options.appVersion || ''),
-    checks,
-    finalCapability
-  };
+  return { ...report, finalCapability };
 }
 
 function redactString(value, key = '') {

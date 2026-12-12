@@ -8,6 +8,22 @@ const {
   sanitizeDiagnosticReport
 } = require('../src/server/app/diagnostics.cjs');
 
+test('macOS diagnostics report independently probed VideoToolbox encoders and decoders', () => {
+  const result = buildAccelerationDiagnostics({
+    platform: 'darwin',
+    arch: 'arm64',
+    ffmpegCapabilities: {
+      hardwareDecoders: [{ value: 'videotoolbox', codec: 'h264' }],
+      burnCodecs: [{ value: 'hevc_videotoolbox' }]
+    }
+  });
+  assert.equal(result.checks.h264Decode.ok, true);
+  assert.equal(result.checks.h264Encode.ok, false);
+  assert.equal(result.checks.hevcEncode.ok, true);
+  assert.equal(result.checks.hevcDecode.ok, false);
+  assert.deepEqual(result.finalCapability, { platform: 'darwin', hardwareDecode: true, hardwareEncode: true });
+});
+
 test('acceleration diagnostics keeps CPU decode separate from CUDA composition', () => {
   const report = buildAccelerationDiagnostics({
     platform: 'win32',

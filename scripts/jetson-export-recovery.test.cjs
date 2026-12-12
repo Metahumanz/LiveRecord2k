@@ -53,6 +53,7 @@ function service() {
   value.log = () => {};
   value.probeJetsonNativeSceneForSource = async () => ({ ok: true, durationSec: 5, metrics: {} });
   value.writeLegacySceneCompatibilityAss = async () => '';
+  value.runJetsonGstreamerTranscode = async () => assert.fail('unexpected compatibility transcode');
   return value;
 }
 
@@ -134,7 +135,10 @@ test('missing earlier windows are rebuilt and a verified later window is reused 
     const app = service(); app.lastExportDiagnosticPath = path.join(dir, 'config', 'last-export-diagnostic.json');
     app.runJetsonCudaSceneGraphTranscode = async input => {
       const start = input.nativeDecode.startTime; calls.push(start);
-      if (start === 30 && fail) throw new Error('stop before final window');
+      if (start === 30 && fail) {
+        input.onProgress(8);
+        throw new Error('stop in final window after native progress');
+      }
       await fs.writeFile(input.nativeVideoOutputPath, Buffer.alloc(2048, start + 1));
       return { nativeMetrics: { ptsBridge: { ok: true, sourceToSceneFrames: 600,
         sceneToEncodeFrames: 600, sourceToEncodeFrames: 600 }, outputStorageVerified: true } };
@@ -142,7 +146,12 @@ test('missing earlier windows are rebuilt and a verified later window is reused 
     return app;
   };
   let recovery;
-  await assert.rejects(make().runChunkedJetsonSceneGraphExport(opts), error => { recovery = error.sceneChunkRecovery; return recovery.chunkCount === 3; });
+  await assert.rejects(make().runChunkedJetsonSceneGraphExport(opts), error => {
+    assert.equal(error.code, 'BR2K_NATIVE_RUNTIME_FAILED_AFTER_COMMIT');
+    recovery = error.sceneChunkRecovery;
+    assert.equal(recovery?.chunkCount, 3);
+    return true;
+  });
   const saved = JSON.parse(await fs.readFile(recovery.manifestPath, 'utf8'));
   await fs.rm(saved.chunks[0].path); await fs.rm(saved.chunks[1].path); fail = false;
   const result = await make().runChunkedJetsonSceneGraphExport(opts);

@@ -70,6 +70,7 @@ export function MaintenancePage({
   const [cleanupScan, setCleanupScan] = useState<CleanupScanResult | null>(null);
   const [diagnosticCopied, setDiagnosticCopied] = useState(false);
   const isLinux = state.platform === 'linux';
+  const isMac = state.platform === 'darwin';
   const canOpenServerPath = state.uiCapabilities?.openServerPath ?? !isLinux;
   const canShutdownService = state.uiCapabilities?.serviceShutdown ?? !isLinux;
   const hasActiveJobs = Boolean(state.update.activeJobs);
@@ -478,7 +479,9 @@ export function MaintenancePage({
           <PathLine label="应用目录" value={state.appRoot || ''} />
           <PathLine label="网页目录" value={state.distRoot || ''} />
           <PathLine label="ffmpeg" value={state.ffmpegPath || ''} />
-          <PathLine label="显卡" value={videoAdapterSummary(state)} />
+          {isMac ? (
+            <PathLine label="媒体引擎" value={state.ffmpegCapabilities?.hwaccels.includes('videotoolbox') ? 'VideoToolbox' : '未探测到'} />
+          ) : <PathLine label="显卡" value={videoAdapterSummary(state)} />}
           <PathLine label="可用编码" value={ffmpegCodecSummary(state)} />
           <PathLine
             label="当前弹幕编码"
@@ -510,7 +513,7 @@ export function MaintenancePage({
               <p className="field-help">已保留最近一次导出失败诊断；报告已脱敏，不包含 Cookie、密码或完整直播地址。</p>
             ) : null}
           </div>
-          {desktopCuda ? (
+          {!isMac && desktopCuda ? (
             <div className={`maintenance-section ${desktopCuda.available ? '' : 'error'}`}>
               <h3>通用 NVIDIA CUDA 自检</h3>
               {desktopCuda.available ? (
@@ -540,7 +543,9 @@ export function MaintenancePage({
           ) : null}
           <div className="maintenance-section">
             <h3>硬件加速自检</h3>
-            <p className="field-help">验证当前编码后端与头像合成。Jetson 会重跑完整 FFmpeg → I420 → nvv4l2 → mux → ffprobe 链路；不会写入录像目录。</p>
+            <p className="field-help">{isMac
+              ? '验证所选的 VideoToolbox 编码器。上面的能力列表显示各格式的硬件解码探测结果。'
+              : '验证当前编码后端与头像合成。Jetson 会重跑完整 FFmpeg → I420 → nvv4l2 → mux → ffprobe 链路；不会写入录像目录。'}</p>
             <button
               className="wide-button fill"
               type="button"
