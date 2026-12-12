@@ -11068,11 +11068,17 @@ try {
           chunkEnd = chunkStart + chunkLength;
           activeEntries = clipAvatarOverlayEntries(avatarLayer, chunkStart, chunkEnd);
         }
-        const initialChunk = chunkIndex === 0;
-        const chunkVideoPaddingSec = initialChunk ? Math.min(leadingVideoPaddingSec, chunkLength) : 0;
-        const chunkTimelineOffset = initialChunk ? chunkStart + chunkVideoPaddingSec : chunkStart;
+        const chunkVideoPaddingSec = Math.min(Math.max(0, leadingVideoPaddingSec - completedDuration), chunkLength);
+        const chunkTimelineOffset = chunkStart + chunkVideoPaddingSec;
         const chunkSeekPrerollSec = Math.min(AVATAR_CHUNK_SEEK_PREROLL_SECONDS, chunkStart);
-        const chunkInputTrimEndSec = chunkSeekPrerollSec + chunkLength;
+        // The filter's PTS reset starts at the first video frame after the
+        // seek. Remove the portion of the seek window that only has audio.
+        const seekStart = chunkStart - chunkSeekPrerollSec;
+        const videoLeadInAfterSeek = leadingVideoPaddingSec > 0
+          ? Math.max(0, sourceStart + leadingVideoPaddingSec - seekStart)
+          : 0;
+        const chunkInputTrimStartSec = Math.max(0, chunkSeekPrerollSec - videoLeadInAfterSeek);
+        const chunkInputTrimEndSec = Math.max(0, chunkSeekPrerollSec + chunkLength - videoLeadInAfterSeek);
         const scriptPath = path.join(temporaryDir, `avatar-chunk-${String(chunkIndex).padStart(5, '0')}.ffscript`);
         const chunkPath = path.join(temporaryDir, `avatar-chunk-${String(chunkIndex).padStart(5, '0')}.mkv`);
         const encodedChunkPath = `${chunkPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.mkv`;
@@ -11102,7 +11108,7 @@ try {
           timelineOffset: chunkTimelineOffset,
           leadingVideoPaddingSec: chunkVideoPaddingSec,
           outputDuration: chunkLength,
-          inputTrimStartSec: chunkSeekPrerollSec,
+          inputTrimStartSec: chunkInputTrimStartSec,
           inputTrimEndSec: chunkInputTrimEndSec,
           preserveSourceFrameTiming: true,
           gpuComposite: useGpuForChunk,
@@ -11134,7 +11140,7 @@ try {
             avatarOverlay: chunkAvatarLayer,
             inputSeek: true,
             inputSeekPrerollSec: chunkSeekPrerollSec,
-            inputTrimStartSec: chunkSeekPrerollSec,
+            inputTrimStartSec: chunkInputTrimStartSec,
             inputTrimEndSec: chunkInputTrimEndSec,
             timelineOffset: chunkTimelineOffset,
             leadingVideoPaddingSec: chunkVideoPaddingSec,
@@ -11162,7 +11168,7 @@ try {
                     duration: chunkLength,
                     inputSeek: true,
                     inputSeekPrerollSec: chunkSeekPrerollSec,
-                    inputTrimStartSec: chunkSeekPrerollSec,
+                    inputTrimStartSec: chunkInputTrimStartSec,
                     inputTrimEndSec: chunkInputTrimEndSec,
                     timelineOffset: chunkTimelineOffset,
                     leadingVideoPaddingSec: chunkVideoPaddingSec,
@@ -11223,7 +11229,7 @@ try {
             timelineOffset: chunkTimelineOffset,
             leadingVideoPaddingSec: chunkVideoPaddingSec,
             outputDuration: chunkLength,
-            inputTrimStartSec: chunkSeekPrerollSec,
+            inputTrimStartSec: chunkInputTrimStartSec,
             inputTrimEndSec: chunkInputTrimEndSec,
             preserveSourceFrameTiming: true,
             gpuComposite: false,
@@ -11251,7 +11257,7 @@ try {
                     duration: chunkLength,
                     inputSeek: true,
                     inputSeekPrerollSec: chunkSeekPrerollSec,
-                    inputTrimStartSec: chunkSeekPrerollSec,
+                    inputTrimStartSec: chunkInputTrimStartSec,
                     inputTrimEndSec: chunkInputTrimEndSec,
                     timelineOffset: chunkTimelineOffset,
                     leadingVideoPaddingSec: chunkVideoPaddingSec,
