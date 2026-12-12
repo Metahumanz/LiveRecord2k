@@ -231,9 +231,40 @@ jobs:
             release/*_linux_*.tar.gz
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS ARM64 update package
+    needs: verify
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build and validate macOS update archive
+        run: npm run build:macos -- --release-archive
+
+      - name: Upload macOS update package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: release/*_macos_arm64.zip
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout release source
@@ -268,7 +299,8 @@ jobs:
             .schemaVersion == 3 and
             .signatureAlgorithm == "ed25519" and
             ([.signed.files[] | select(.platform == "linux" and .arch == "x64") | .kind] | sort | unique) == ["deb", "tarball"] and
-            ([.signed.files[] | select(.platform == "linux" and .arch == "arm64") | .kind] | sort | unique) == ["deb", "tarball"]
+            ([.signed.files[] | select(.platform == "linux" and .arch == "arm64") | .kind] | sort | unique) == ["deb", "tarball"] and
+            ([.signed.files[] | select(.platform == "darwin" and .arch == "arm64") | [.kind, .signing]]) == [["macos-app", "local-identity"]]
           ' release/update.json >/dev/null
           jq -j -cS '.signed' release/update.json > release/update-signed.json
           jq -r '.signature' release/update.json | openssl base64 -d -A > release/update-signature.bin

@@ -224,7 +224,8 @@ function classifyDanmakuEventIgnore(command, event) {
   return 'unsupportedCommand';
 }
 
-const DEFAULT_CJK_FONT = process.platform === 'linux' ? 'Noto Sans CJK SC' : 'Microsoft YaHei';
+const CJK_FONT_BY_PLATFORM = { darwin: 'Hiragino Sans GB', linux: 'Noto Sans CJK SC' };
+const DEFAULT_CJK_FONT = CJK_FONT_BY_PLATFORM[process.platform] || 'Microsoft YaHei';
 const DEFAULT_DANMAKU_STYLE = {
   playWidth: 1920,
   playHeight: 1080,
@@ -2678,6 +2679,7 @@ function wrapTextToWidthLines(text, maxWidth, fontSize, maxLines, tokens, emojiS
 }
 
 module.exports = {
+  DEFAULT_CJK_FONT,
   danmakuCommandType,
   getDanmakuEventVideoTime,
   normalizeDanmakuEvent,

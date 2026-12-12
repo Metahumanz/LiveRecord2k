@@ -9,7 +9,7 @@
 - 想保存哔哩哔哩直播源流的用户。
 - 想同时保留无弹幕录像和弹幕记录的用户。
 - 想在录制后生成带弹幕视频或剪辑片段的用户。
-- 想在 Windows 桌面、Linux 服务器或 ARM64 设备上用浏览器界面管理录制任务的用户。
+- 想在 Windows、搭载 Apple 芯片的 Mac、Linux 服务器或 ARM64 设备上用浏览器界面管理录制任务的用户。
 - 想在 NVIDIA Jetson 上使用硬件解码、CUDA Scene 和硬件编码能力的用户。
 
 ## Windows 快速开始
@@ -45,6 +45,24 @@ npm run dev
 ```text
 http://127.0.0.1:3263
 ```
+
+## macOS 本机安装和更新
+
+支持搭载 Apple 芯片的 Mac，系统需要 macOS 14 或以上。构建需要 ARM64 Node.js 24、Xcode 命令行工具和钥匙串中的 Apple Development 签名身份。多个签名身份可通过 `MACOS_SIGN_IDENTITY` 指定证书名称或指纹。
+
+```sh
+npm ci --ignore-scripts
+npm run build:macos -- --install
+open "$HOME/Applications/BiliRecord2K.app"
+```
+
+应用内置 Node.js、FFmpeg 和 FFprobe。菜单栏可以打开 WebUI、查看后台日志或退出。关闭浏览器后录制继续运行。新安装的默认保存目录是 `~/Movies/哔哩录播2K`，配置保存在 `~/Library/Application Support/BiliRecord2K`。已有 macOS 源码运行配置会从原配置目录继续读取。
+
+首次安装完成后，正式新版可以从 WebUI 的“软件维护” → “版本更新”直接检查、下载和安装。有录制、合并、烧录、预览或导出任务时可选择“结束后更新”，也可开启每 6 小时自动检查。安装完成后应用会在原路径重新启动，配置和录像继续使用原来的目录。
+
+GitHub Release 会提供 Mac 更新包和 Ed25519 签名清单。应用在本机验证清单、SHA-256、版本及架构，再用钥匙串中现有的 Apple Development 身份为新版签名。固定的应用标识和签名身份用于沿用已有的 macOS 授权。更新无需 Apple 公证或每次重新构建。钥匙串签名身份需要保持可用，首次访问受保护的目录仍遵循 macOS 的授权流程。
+
+开发者可以用 `npm run build:macos -- --stage-update` 将自己的新版构建放进本地更新源，用于本机测试。
 
 ## 第一次使用
 

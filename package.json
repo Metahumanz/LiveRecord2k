@@ -9,6 +9,7 @@
     "build": "node scripts/build-webui.cjs",
     "build:msix": "node scripts/build-msix.cjs",
     "build:linux": "node scripts/build-linux.cjs",
+    "build:macos": "node scripts/build-macos.cjs",
     "stress:recording": "node scripts/recording-preemption-stress.cjs",
     "test": "node scripts/run-tests.cjs quick",
     "test:integration": "node scripts/run-tests.cjs integration",

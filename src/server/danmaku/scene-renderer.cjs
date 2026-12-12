@@ -370,6 +370,14 @@ function textVariants(object) {
 }
 
 function textFontOptions(props) {
+  // The app's static macOS FFmpeg draws text without Fontconfig.
+  if (process.platform === 'darwin') {
+    const arial = number(props.fontWeight, 400) >= 600 ? 'Arial Bold' : 'Arial';
+    const file = props.fontFamily === 'Arial'
+      ? `/System/Library/Fonts/Supplemental/${arial}.ttf`
+      : '/System/Library/Fonts/Hiragino Sans GB.ttc';
+    return `fontfile='${file}'`;
+  }
   const family = props.fontFamily || 'Arial';
   // drawtext parses Fontconfig patterns from fontfile; font is only a family.
   return "font='" + quoteFilter(family) + "':fontfile='" +
