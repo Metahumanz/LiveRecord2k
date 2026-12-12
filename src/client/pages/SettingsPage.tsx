@@ -409,7 +409,7 @@ export function SettingsPage({
             </label>
 
             <label className="field">
-              <span>画质参数 CRF</span>
+              <span>{selectedCodec?.vendor === 'apple' ? '画质参数' : '画质参数 CRF'}</span>
               <input
                 type="number"
                 min={16}

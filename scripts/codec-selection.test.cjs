@@ -21,8 +21,35 @@ test('video encoder arguments are an explicit whitelist rather than a generic CR
   appendWhitelistedVideoEncoderArgs(v4l2, { codec: 'h264_v4l2m2m', crf: 24 });
   assert.ok(v4l2.includes('-b:v'));
   assert.ok(!v4l2.includes('-crf'));
+
+  const videoToolbox = [];
+  appendWhitelistedVideoEncoderArgs(videoToolbox, { codec: 'hevc_videotoolbox', crf: 24 });
+  assert.deepEqual(videoToolbox, ['-c:v', 'hevc_videotoolbox', '-allow_sw', '0', '-q:v', '76']);
   assert.throws(() => appendWhitelistedVideoEncoderArgs([], { codec: 'not-an-encoder', crf: 24 }), /未知或未获准/);
   assert.throws(() => appendWhitelistedVideoEncoderArgs([], { codec: 'h264_nvv4l2', crf: 24 }), /GStreamer/);
+});
+
+test('probed VideoToolbox codecs are offered for burn, preview, and compatible merges', () => {
+  const service = new LiveRecordService();
+  service.ffmpegCapabilities = {
+    burnCodecs: ['hevc_videotoolbox', 'h264_videotoolbox', 'libx265', 'libx264'].map(value => ({ value })),
+    hardwareDecoders: ['h264', 'hevc'].map(codec => ({ value: 'videotoolbox', label: 'Apple VideoToolbox', codec }))
+  };
+  assert.equal(service.chooseBurnCodec(''), 'hevc_videotoolbox');
+  assert.equal(service.chooseBurnCodec('libx264'), 'libx264');
+  assert.equal(service.getPreviewCodec(), 'h264_videotoolbox');
+  assert.equal(service.getMergeEncoderPlan({ codec: 'hevc', pixelFormat: 'yuv420p' }).preferred, 'hevc_videotoolbox');
+  assert.equal(service.getMergeEncoderPlan({ codec: 'hevc', bitDepth: 10 }).preferred, 'libx265');
+  assert.equal(service.getHardwareDecoder({ codec: 'hevc', bitDepth: 10 }).value, 'videotoolbox');
+  assert.equal(service.getHardwareDecoder({ codec: 'h264', pixelFormat: 'yuv444p' }).value, 'software');
+
+  const preview = createPreviewHlsArgs({
+    inputPath: 'input.mp4', playlistPath: 'index.m3u8', segmentPattern: 'segment_%03d.ts',
+    codec: 'h264_videotoolbox', decoder: 'videotoolbox'
+  });
+  assert.equal(preview[preview.indexOf('-hwaccel') + 1], 'videotoolbox');
+  assert.equal(preview[preview.indexOf('-c:v') + 1], 'h264_videotoolbox');
+  assert.ok(preview.includes('-realtime'));
 });
 
 test('burn and preview argument builders reject an omitted or unknown encoder', () => {

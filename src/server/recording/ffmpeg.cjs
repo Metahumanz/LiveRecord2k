@@ -146,6 +146,12 @@ function appendWhitelistedVideoEncoderArgs(args, options = {}) {
     args.push('-c:v', codec, '-quality', options.preview ? 'speed' : 'balanced', '-qp_i', String(quality || 24), '-qp_p', String(quality || 24));
     return codec;
   }
+  if (/^(?:h264|hevc)_videotoolbox$/.test(codec)) {
+    const videoToolboxQuality = Math.max(1, Math.min(100, Math.round(100 - (quality || 24))));
+    args.push('-c:v', codec, '-allow_sw', '0', '-q:v', String(videoToolboxQuality));
+    if (options.preview) args.push('-realtime', '1');
+    return codec;
+  }
   if (/^(?:h264|hevc)_v4l2m2m$/.test(codec)) {
     args.push('-c:v', codec, '-b:v', getV4l2TargetBitrate(quality || 24, codec, { preview: Boolean(options.preview) }));
     return codec;
@@ -229,7 +235,7 @@ function appendHardwareDecodeInputArgs(args, decoder, options = {}) {
     args.push('-c:v', value);
     return;
   }
-  const supported = new Set(['cuda', 'qsv', 'd3d11va', 'dxva2', 'vaapi']);
+  const supported = new Set(['cuda', 'qsv', 'd3d11va', 'dxva2', 'vaapi', 'videotoolbox']);
   if (!supported.has(value)) {
     throw new Error(`不支持的硬件解码方式：${value}`);
   }

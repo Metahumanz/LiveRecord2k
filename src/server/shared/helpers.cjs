@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { validateRemoteUrl } = require('./security.cjs');
 const { ffmpegEnvironment } = require('../recording/fontconfig.cjs');
-const { appendHardwareDecodeInputArgs, formatFfmpegSeconds } = require('../recording/ffmpeg.cjs');
+const { appendHardwareDecodeInputArgs, appendWhitelistedVideoEncoderArgs, formatFfmpegSeconds } = require('../recording/ffmpeg.cjs');
 const { scanFullMedia } = require('../recording/media-full-scan.cjs');
 
 let ffmpegStatic = null;
@@ -36,6 +36,8 @@ const BURN_CODEC_CANDIDATES = [
   { value: 'h264_qsv', label: 'Intel H.264 硬件编码', kind: 'hardware', vendor: 'intel' },
   { value: 'hevc_amf', label: 'AMD H.265 硬件编码', kind: 'hardware', vendor: 'amd' },
   { value: 'h264_amf', label: 'AMD H.264 硬件编码', kind: 'hardware', vendor: 'amd' },
+  { value: 'hevc_videotoolbox', label: 'Apple VideoToolbox H.265 硬件编码', kind: 'hardware', vendor: 'apple', platform: 'darwin' },
+  { value: 'h264_videotoolbox', label: 'Apple VideoToolbox H.264 硬件编码', kind: 'hardware', vendor: 'apple', platform: 'darwin' },
   // Jetson's encoder is exposed through V4L2.  These FFmpeg codecs are
   // intentionally probed with an actual encode below: merely finding a DRM
   // card or nvidia-smi must never mark the backend usable.
@@ -91,6 +93,7 @@ const HARDWARE_DECODER_CANDIDATES = [
   { value: 'd3d11va', label: 'Direct3D 11', platform: 'win32' },
   { value: 'dxva2', label: 'DirectX VA2', platform: 'win32' },
   { value: 'vaapi', label: 'VA-API', platform: 'linux', vendors: ['intel', 'amd'] },
+  { value: 'videotoolbox', label: 'Apple VideoToolbox', vendor: 'apple', platform: 'darwin' },
   // Jetson's L4T FFmpeg exposes the NVIDIA decoder as a codec rather than a
   // `-hwaccel` device.  Probe the actual decoder on a matching small sample;
   // a Jetson image can list CUDA in `-hwaccels` while still lacking this
@@ -752,6 +755,8 @@ async function detectFfmpegCapabilities(ffmpegPath, options = {}) {
   const jetsonBurnTests = {};
 
   for (const candidate of BURN_CODEC_CANDIDATES) {
+    if (candidate.platform === 'darwin' && process.platform !== 'darwin') continue;
+    if (process.platform === 'darwin' && candidate.kind === 'hardware' && candidate.platform !== 'darwin') continue;
     if (candidate.backend === 'gstreamer') {
       if (!shouldTestHardwareEncoder(candidate, videoAdapters)) {
         unavailableBurnCodecs.push({ ...candidate, reason: '当前平台不支持 Jetson GStreamer 编码后端' });
@@ -888,17 +893,20 @@ function getJetsonSelfTestSamplePath(sourceCodec, options = {}) {
 async function testFfmpegHardwareDecoder(ffmpegPath, accelerator, inputPath) {
   try {
     const cuda = accelerator === 'cuda';
+    const videoToolbox = accelerator === 'videotoolbox';
     const inputArgs = [];
     appendHardwareDecodeInputArgs(inputArgs, accelerator, { cudaOutput: cuda });
-    // Require a device frame so FFmpeg cannot pass the CUDA probe by falling back to CPU.
+    if (videoToolbox) inputArgs.push('-hwaccel_output_format', 'videotoolbox_vld');
+    // Require a device frame so these probes cannot pass with a CPU decoder.
     const scale = 'scale=320:180,format=yuv420p';
-    const filter = cuda ? `hwdownload,format=nv12|p010le,${scale}` : scale;
+    const filter = cuda || videoToolbox ? `hwdownload,format=nv12|p010le,${scale}` : scale;
     const result = await runCapturedProcess(
       ffmpegPath,
       [
         '-hide_banner',
         '-loglevel',
         'error',
+        ...(videoToolbox ? ['-abort_on', 'empty_output'] : []),
         ...inputArgs,
         '-i',
         inputPath,
@@ -1244,12 +1252,17 @@ async function testFfmpegEncoder(ffmpegPath, codec, options = {}) {
   const frames = Math.max(1, Math.round(Number(options.frames) || 1));
   const timeoutMs = Math.max(1000, Number(options.timeoutMs) || 10000);
   try {
+    const videoToolbox = /^(?:h264|hevc)_videotoolbox$/.test(codec);
+    const encoderArgs = [];
+    if (videoToolbox) appendWhitelistedVideoEncoderArgs(encoderArgs, { codec, quality: 24 });
+    else encoderArgs.push('-c:v', codec);
     const result = await runCapturedProcess(
       ffmpegPath,
       [
         '-hide_banner',
         '-loglevel',
         'error',
+        ...(videoToolbox ? ['-abort_on', 'empty_output'] : []),
         '-f',
         'lavfi',
         '-i',
@@ -1257,8 +1270,7 @@ async function testFfmpegEncoder(ffmpegPath, codec, options = {}) {
         '-frames:v',
         String(frames),
         '-an',
-        '-c:v',
-        codec,
+        ...encoderArgs,
         '-f',
         'null',
         '-'
@@ -4197,6 +4209,8 @@ module.exports = {
   ...sceneGraph,
   ...sceneRenderer,
   ...ffmpegHelpers,
+  BURN_CODEC_CANDIDATES,
+  BURN_CODEC_VALUES,
   fetchWithTimeout,
   requestBiliJsonWithCookies,
   getSetCookieHeaders,
