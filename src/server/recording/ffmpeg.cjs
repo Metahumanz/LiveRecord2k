@@ -1355,7 +1355,8 @@ function createBurnAudioMuxArgs({
   container,
   leadingAudioPaddingSec = 0,
   includeAudio = true,
-  copyAudio = false
+  copyAudio = false,
+  endAtVideoEof = true
 }) {
   const hasStart = Number.isFinite(Number(startTime)) && Number(startTime) > 0;
   const hasDuration = Number.isFinite(Number(duration)) && Number(duration) > 0;
@@ -1410,9 +1411,9 @@ function createBurnAudioMuxArgs({
         '-ac',
         '2'
       );
-      // With finite padded audio, the rendered video's EOF owns the tail.
-      // This also prevents silence from extending past a partial final frame.
-      args.push('-shortest');
+      // Callers with a verified clip window can use -t alone. Older FFmpeg
+      // versions can drop delayed copied video packets when -shortest is set.
+      if (endAtVideoEof) args.push('-shortest');
     }
   } else {
     args.push('-an');
