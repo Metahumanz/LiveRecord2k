@@ -16,6 +16,7 @@ const {
   displayAreaMetrics
 } = require('./layout-engine.cjs');
 const {
+  DEFAULT_CJK_FONT,
   getSideChatMetrics,
   getMinimalSideChatMetrics,
   getSideInteractionCardMetrics,
@@ -257,7 +258,7 @@ function legacyText(graph, id, segment, x, y, text, fontSize, color, zIndex, wei
     animations: legacySegmentAnimations(segment, x, y),
     props: {
       text: sourceText,
-      fontFamily: process.platform === 'linux' ? 'Noto Sans CJK SC' : 'Microsoft YaHei',
+      fontFamily: DEFAULT_CJK_FONT,
       fontSize,
       fontWeight: weight || 400,
       lineHeight: fontSize * 1.13,
@@ -285,7 +286,7 @@ function legacyRichText(graph, id, segment, x, y, assText, fontSize, color, zInd
     props: {
       text: visible,
       assText: libassText,
-      fontFamily: process.platform === 'linux' ? 'Noto Sans CJK SC' : 'Microsoft YaHei',
+      fontFamily: DEFAULT_CJK_FONT,
       fontSize,
       fontWeight: 400,
       lineHeight: fontSize * 1.13,

@@ -1,4 +1,6 @@
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const {
   LiveRecordService,
   DEV_MODE,
@@ -11,7 +13,9 @@ const {
 const { createViteMiddleware, handleRequest } = require('./routes.cjs');
 
 async function start() {
+  const desktopParent = process.ppid;
   const service = new LiveRecordService();
+  const desktopSession = process.platform === 'darwin' && process.env.BILI_RECORD_DESKTOP_SESSION_DIR;
   await service.init();
   const vite = DEV_MODE ? await createViteMiddleware() : null;
   const port = getRuntimePort(service.settings.serverPort);
@@ -43,7 +47,7 @@ async function start() {
         openUrl(url);
       }
       console.log(`监听地址 ${listenLabel} 已被占用，已尝试打开现有 WebUI: ${url}`);
-      process.exit(0);
+      process.exit(desktopSession ? 1 : 0);
       return;
     }
     throw error;
@@ -56,6 +60,11 @@ async function start() {
       console.log(`局域网访问: http://本机局域网IP:${port}`);
     }
     console.log('浏览器关闭后，保持这个 Node 进程运行即可继续监听/录制。');
+    if (desktopSession) {
+      const readyPath = path.join(desktopSession, 'ready.json');
+      fs.writeFileSync(`${readyPath}.tmp`, JSON.stringify({ url, openBrowser: service.settings.openBrowserOnStart }));
+      fs.renameSync(`${readyPath}.tmp`, readyPath);
+    }
     if (OPEN_BROWSER && service.settings.openBrowserOnStart) {
       setTimeout(() => openUrl(url), 300);
     }
@@ -82,6 +91,11 @@ async function start() {
   service.setShutdownHandler(shutdown);
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  if (desktopSession) {
+    setInterval(() => {
+      if (process.ppid !== desktopParent) shutdown('macOS 菜单栏应用已退出');
+    }, 2000).unref();
+  }
 }
 
 module.exports = { start };

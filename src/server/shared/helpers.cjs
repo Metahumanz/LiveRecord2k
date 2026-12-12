@@ -1031,7 +1031,10 @@ async function probeMediaFirstVideoPacket(ffmpegPath, filePath, options = {}) {
     '-hide_banner', '-nostdin', '-loglevel', 'verbose', '-debug_ts',
     '-i', filePath, '-t', '3', '-map', '0:v:0', '-c', 'copy', '-f', 'null', '-'
   ], { timeoutMs: Number(options.timeoutMs || 8000), maxOutputBytes: 128 * 1024 });
-  return result.status === 0 && !result.timedOut && /\bmuxer\s+<-\s+type:video\s+pkt_pts:/i.test(result.stderr || '');
+  const stderr = result.stderr || '';
+  return result.status === 0 && !result.timedOut &&
+    (/\bmuxer\s+<-\s+type:video\s+pkt_pts:/i.test(stderr) ||
+      /\[vost#\d+:\d+\/copy\s+@[^\]\r\n]*\]\s+muxer\s+<-\s+pts:/i.test(stderr));
 }
 
 function runCapturedProcess(command, args, options = {}) {
@@ -3567,7 +3570,7 @@ function normalizeUpdateManifest(payload, options = {}) {
   const legacyPackageType = normalizeUpdatePackageType(payload.packageType || legacyPackageUrl, platform);
   const legacyPlatform = inferUpdatePlatform(payload.platform || legacyPackageUrl, legacyPackageType);
   const canUseLegacyPackage = !packageFile && (!legacyPlatform || legacyPlatform === platform);
-  const packageUrl = packageFile?.url || (canUseLegacyPackage ? legacyPackageUrl : '');
+  const packageUrl = packageFile?.url || (canUseLegacyPackage && platform !== 'darwin' ? legacyPackageUrl : '');
   const packageType = packageFile?.packageType || legacyPackageType;
   return {
     version: normalizeVersion(payload.version || payload.tagName || ''),
@@ -3612,6 +3615,9 @@ function normalizeUpdateArch(value) {
 
 function normalizeUpdatePackageType(value, platform = process.platform) {
   const text = String(value || '').trim().toLowerCase();
+  if (text === 'macos-app' || /_macos_(?:arm64|x64)\.zip(?:$|[?#])/i.test(text)) {
+    return 'macos-app';
+  }
   if (text === 'deb' || /\.deb(?:$|[?#])/i.test(text)) {
     return 'deb';
   }
@@ -3642,6 +3648,7 @@ function inferUpdatePlatform(value, packageType = '') {
     return explicit;
   }
   const text = String(value || '').toLowerCase();
+  if (packageType === 'macos-app') return 'darwin';
   if (packageType === 'deb' || packageType === 'tarball' || /\.(?:deb|tar\.gz|tgz)(?:$|[?#])/i.test(text)) return 'linux';
   if (packageType === 'installer' || packageType === 'portable' || packageType === 'msix' || /\.(?:exe|msi|msix|zip)(?:$|[?#])/i.test(text)) return 'win32';
   return '';
@@ -3653,7 +3660,8 @@ function inferUpdatePackageKindFromName(value) {
   if (/.(?:tar\.gz|tgz)$/.test(text)) return 'tarball';
   if (/.(?:msix|appinstaller)$/.test(text)) return 'msix';
   if (/.(?:exe|msi)$/.test(text) && /(?:setup|install|installer)/.test(text)) return 'installer';
-  if (/.zip$/.test(text)) return 'portable';
+  if (/_macos_(?:arm64|x64)\.zip$/.test(text)) return 'macos-app';
+  if (/\.zip$/.test(text)) return 'portable';
   return '';
 }
 
@@ -3661,6 +3669,7 @@ function inferUpdateArchFromName(value) {
   const text = String(value || '').toLowerCase();
   if (/(?:^|[_-])(?:amd64|x86_64)(?:[._-]|$)/.test(text)) return 'x64';
   if (/(?:^|[_-])(?:arm64|aarch64)(?:[._-]|$)/.test(text)) return 'arm64';
+  if (/(?:^|[_-])x64(?:[._-]|$)/.test(text)) return 'x64';
   if (/(?:^|[_-])(?:i386|i686)(?:[._-]|$)/.test(text)) return 'ia32';
   if (/.(?:exe|msi|msix|zip)$/.test(text)) return 'x64';
   return '';
@@ -3680,6 +3689,7 @@ function selectUpdatePackageFile(files, { platform, arch, preferredPackageType }
     })
     .filter((file) => file.url)
     .filter((file) => !file.platform || file.platform === platform)
+    .filter((file) => platform !== 'darwin' || (file.platform === 'darwin' && file.packageType === 'macos-app' && file.arch === arch))
     .filter((file) => file.arch === 'all' || !arch || file.arch === arch);
   const typeOrder = platform === 'linux' ? ['deb', 'tarball'] : platform === 'win32' ? ['msix', 'installer', 'portable'] : [];
   candidates.sort((left, right) => {
@@ -3794,6 +3804,7 @@ function updatePackageLabel(manifest) {
   if (packageType === 'deb') return 'Debian 安装包';
   if (packageType === 'tarball') return 'Linux 更新包';
   if (packageType === 'msix') return 'MSIX 安装包';
+  if (packageType === 'macos-app') return 'macOS 更新包';
   return isInstallerUpdatePackage(manifest, manifest?.packageUrl) ? '安装器' : '更新包';
 }
 

@@ -662,6 +662,13 @@ test('long fractional-rate concat does not accumulate millisecond error at every
   }
 });
 
+function assertAvatarPixel(actual, expected) {
+  // FFmpeg builds can round a color conversion to nearby RGB values.
+  assert.equal(actual.length, expected.length);
+  assert.ok(actual.every((value, index) => Math.abs(value - expected[index]) <= 3),
+    `avatar pixel [${actual}] differs from [${expected}]`);
+}
+
 test('photo avatars are composed through a separate transparent side layer and keep an MP4-compatible output', async () => {
   const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-avatar-layer-burn-'));
   const inputPath = path.join(tempDir, 'input.mp4');
@@ -738,7 +745,7 @@ test('photo avatars are composed through a separate transparent side layer and k
     const info = await probeMediaFileInfo(ffmpegPath, outputPath);
     assert.ok(info.videoInfo);
     assert.ok(info.audioInfo);
-    assert.equal(info.videoInfo.pixelFormat, 'yuv420p');
+    assert.match(info.videoInfo.pixelFormat, /^yuvj?420p$/);
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
@@ -823,9 +830,9 @@ test('multiple recorded avatars remain visible in separate chunked time windows'
       return [...(await fsp.readFile(rawPath)).subarray(0, 3)];
     };
 
-    assert.deepEqual(await samplePixel(0.2, 34, 44, 'red'), [252, 0, 0]);
-    assert.deepEqual(await samplePixel(0.8, 34, 84, 'blue'), [0, 0, 252]);
-    assert.deepEqual(await samplePixel(0.2, 34, 84, 'empty'), [0, 0, 0]);
+    assertAvatarPixel(await samplePixel(0.2, 34, 44, 'red'), [252, 0, 0]);
+    assertAvatarPixel(await samplePixel(0.8, 34, 84, 'blue'), [0, 0, 252]);
+    assertAvatarPixel(await samplePixel(0.2, 34, 84, 'empty'), [0, 0, 0]);
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
@@ -907,9 +914,9 @@ test('long avatar burns process each source-time chunk independently and keep A/
       assert.equal(sampled.status, 0, sampled.stderr);
       return [...(await fsp.readFile(rawPath)).subarray(0, 3)];
     };
-    assert.deepEqual(await samplePixel(0.2, 34, 44, 'red'), [252, 0, 0]);
-    assert.deepEqual(await samplePixel(1.2, 34, 84, 'blue'), [0, 0, 252]);
-    assert.deepEqual(await samplePixel(0.2, 34, 84, 'empty'), [0, 0, 0]);
+    assertAvatarPixel(await samplePixel(0.2, 34, 44, 'red'), [252, 0, 0]);
+    assertAvatarPixel(await samplePixel(1.2, 34, 84, 'blue'), [0, 0, 252]);
+    assertAvatarPixel(await samplePixel(0.2, 34, 84, 'empty'), [0, 0, 0]);
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true });
   }

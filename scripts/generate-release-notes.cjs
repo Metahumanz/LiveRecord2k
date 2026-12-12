@@ -5,6 +5,8 @@ const INSTALLATION_NOTES = `## 安装说明
 
 Windows：新用户使用 \`bili-record-2k-setup.exe\`；免安装使用 \`bili-record-2k-webui.zip\`。
 
+macOS（Apple 芯片）：已安装的应用可在“软件维护”中检查并安装新版。
+
 Debian/Ubuntu x64 或 ARM64：下载架构匹配的 \`.deb\` 后运行 \`sudo apt install ./bili-record-2k_版本_架构.deb\`。
 
 其他使用 systemd 的 x64/ARM64 Linux：下载架构匹配的 \`_linux_架构.tar.gz\`，解压后运行 \`sudo ./install.sh\`。

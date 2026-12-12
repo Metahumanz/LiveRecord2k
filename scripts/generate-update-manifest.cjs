@@ -36,6 +36,13 @@ async function main() {
       pattern: new RegExp(`^bili-record-2k_${escapeRegex(version)}_linux_(x64|arm64)\\.tar\\.gz$`),
       kind: 'tarball',
       platform: 'linux'
+    },
+    {
+      pattern: new RegExp(`^bili-record-2k_${escapeRegex(version)}_macos_arm64\\.zip$`),
+      kind: 'macos-app',
+      platform: 'darwin',
+      arch: 'arm64',
+      signing: 'local-identity'
     }
   ];
   const entries = await fsp.readdir(releaseDir, { withFileTypes: true });
@@ -51,6 +58,7 @@ async function main() {
       kind: spec.kind,
       platform: spec.platform,
       arch,
+      ...(spec.signing ? { signing: spec.signing } : {}),
       url: `https://github.com/${repository}/releases/download/${tagName}/${encodeURIComponent(entry.name)}`,
       sha256: await fileSha256(path.join(releaseDir, entry.name))
     });
@@ -61,7 +69,8 @@ async function main() {
     ['deb', 'linux', 'x64'],
     ['deb', 'linux', 'arm64'],
     ['tarball', 'linux', 'x64'],
-    ['tarball', 'linux', 'arm64']
+    ['tarball', 'linux', 'arm64'],
+    ['macos-app', 'darwin', 'arm64']
   ]) {
     const [kind, platform, arch] = required;
     if (!files.some((file) => file.kind === kind && file.platform === platform && file.arch === arch)) {

@@ -310,7 +310,7 @@ export function MaintenancePage({
           <PathLine label="最新版本" value={state.update.latestVersion || '尚未检查'} />
           <PathLine label="更新状态" value={state.update.message || '尚未检查更新'} />
           <UpdateProgress update={state.update} />
-          {state.platform === 'linux' ? (
+          {state.platform === 'linux' || state.update.macosManaged ? (
             <div className="toggle-list">
               <Toggle
                 label="自动更新（每 6 小时检查，任务结束后安装）"
@@ -326,7 +326,8 @@ export function MaintenancePage({
             <button
               className="wide-button fill"
               type="button"
-              disabled={busy.has('update-check')}
+              disabled={busy.has('update-check') ||
+                (state.update.macosManaged && ['downloading', 'applying'].includes(state.update.status))}
               onClick={() => run('update-check', recorder.checkUpdate)}
             >
               <RefreshCw size={18} />

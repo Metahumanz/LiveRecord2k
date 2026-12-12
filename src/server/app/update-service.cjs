@@ -24,10 +24,15 @@ const {
   getAppVersion,
   getAppPackageType
 } = require('../shared/helpers.cjs');
+const { localMacUpdateBundle, readLocalMacUpdate, normalizeSignedMacManifest, stageMacUpdate } = require('./macos-update.cjs');
 
 const APP_ROOT = getAppRoot();
 const APP_VERSION = getAppVersion();
 const APP_PACKAGE_TYPE = getAppPackageType({ platform: process.platform, appRoot: APP_ROOT });
+const MAC_BUNDLE = process.platform === 'darwin' && process.env.BILI_RECORD_DESKTOP_BUNDLE;
+const MAC_SESSION = process.platform === 'darwin' && process.env.BILI_RECORD_DESKTOP_SESSION_DIR;
+const MAC_MANAGED = Boolean(MAC_BUNDLE && MAC_SESSION && APP_PACKAGE_TYPE === 'macos-app');
+const MAC_PUBLIC_KEY = path.join(APP_ROOT, MAC_BUNDLE ? 'update-public-key.pem' : 'packaging/linux/update-public-key.pem');
 const DEFAULT_UPDATE_MANIFEST_URL =
   process.env.BILI_RECORD_UPDATE_URL ||
   'https://github.com/Metahumanz/LiveRecord2k/releases/latest/download/update.json';
@@ -47,9 +52,14 @@ function getPublicUpdateState() {
     ...this.updateState,
     currentVersion: APP_VERSION,
     activeJobs: this.hasActiveJobs(),
-    autoApplySupported: this.supportsManagedLinuxUpdate(),
+    autoApplySupported: this.supportsManagedLinuxUpdate() || MAC_MANAGED,
+    macosManaged: MAC_MANAGED,
     msixManaged: this.usesMsixAppInstallerUpdate()
   };
+}
+
+function hasUpdatePackage(manifest) {
+  return Boolean(manifest?.packageUrl || manifest?.localBundle);
 }
 
 function usesMsixAppInstallerUpdate() {
@@ -111,12 +121,14 @@ async function checkUpdate() {
     }), 45000, '检查更新超时：45 秒内没有收到更新源响应。');
     acceptingStatus = false;
     const latestVersion = manifest.version || manifest.tagName || '';
-    const hasUpdate = compareVersions(latestVersion, APP_VERSION) > 0;
+    const hasUpdate = hasUpdatePackage(manifest) && compareVersions(latestVersion, APP_VERSION) > 0;
     const updateMessage = hasUpdate
       ? this.usesMsixAppInstallerUpdate()
         ? this.createMsixUpdateMessage(latestVersion)
         : `发现新版本 ${latestVersion}`
-      : `当前已是最新版本 ${APP_VERSION}`;
+      : process.platform === 'darwin' && !hasUpdatePackage(manifest)
+        ? '暂无适用于本机的 macOS 更新包。'
+        : `当前已是最新版本 ${APP_VERSION}`;
     this.updateState = {
       ...this.updateState,
       status: hasUpdate ? 'available' : 'up-to-date',
@@ -155,7 +167,7 @@ async function queueUpdateAfterJobs() {
   if (!this.updateState.manifest || this.updateState.status === 'idle' || this.updateState.status === 'up-to-date') {
     await this.checkUpdate();
   }
-  if (!this.updateState.manifest || compareVersions(this.updateState.latestVersion, APP_VERSION) <= 0) {
+  if (!hasUpdatePackage(this.updateState.manifest) || compareVersions(this.updateState.latestVersion, APP_VERSION) <= 0) {
     return this.getState();
   }
   if (this.usesMsixAppInstallerUpdate()) {
@@ -168,7 +180,7 @@ async function queueUpdateAfterJobs() {
     ...this.updateState,
     status: 'queued',
     queued: true,
-    message: this.supportsManagedLinuxUpdate()
+    message: this.supportsManagedLinuxUpdate() || MAC_MANAGED
       ? `已排队更新到 ${this.updateState.latestVersion}，全部媒体任务结束后将自动校验、安装并重启服务。`
       : `已排队更新到 ${this.updateState.latestVersion}，全部媒体任务结束后自动下载更新包。`
   };
@@ -185,7 +197,7 @@ async function downloadUpdateOnly() {
     await this.checkUpdate();
   }
   const manifest = this.updateState.manifest;
-  if (!manifest || compareVersions(manifest.version, APP_VERSION) <= 0) {
+  if (!manifest?.packageUrl || compareVersions(manifest.version, APP_VERSION) <= 0) {
     return this.getState();
   }
   if (this.usesMsixAppInstallerUpdate()) {
@@ -267,15 +279,19 @@ async function applyUpdateInternal() {
     return this.getState();
   }
 
-  if (!this.updateState.manifest || compareVersions(this.updateState.latestVersion, APP_VERSION) <= 0) {
+  if (!hasUpdatePackage(this.updateState.manifest) || compareVersions(this.updateState.latestVersion, APP_VERSION) <= 0) {
     await this.checkUpdate();
   }
   const manifest = this.updateState.manifest;
-  if (!manifest || compareVersions(manifest.version, APP_VERSION) <= 0) {
+  if (!hasUpdatePackage(manifest) || compareVersions(manifest.version, APP_VERSION) <= 0) {
     return this.getState();
   }
 
   try {
+    if (MAC_MANAGED && manifest.localBundle) {
+      await applyMacUpdate.call(this, manifest, '');
+      return this.getState();
+    }
     const usablePackagePath = await this.getUsableDownloadedPackage(manifest);
     this.updateState = {
       ...this.updateState,
@@ -294,6 +310,10 @@ async function applyUpdateInternal() {
     this.markSystemDirty();
 
     const packagePath = usablePackagePath || (await this.downloadUpdatePackage(manifest));
+    if (MAC_MANAGED) {
+      await applyMacUpdate.call(this, manifest, packagePath);
+      return this.getState();
+    }
     if (process.platform === 'linux' && this.supportsManagedLinuxUpdate()) {
       const managedRequest = await this.requestManagedLinuxUpdate(manifest, packagePath);
       this.updateState = {
@@ -336,6 +356,51 @@ async function applyUpdateInternal() {
   return this.getState();
 }
 
+async function applyMacUpdate(manifest, packagePath) {
+  await fsp.mkdir(this.getUpdateDir(), { recursive: true, mode: 0o700 });
+  const publicKey = manifest.localBundle ? null : await fsp.readFile(MAC_PUBLIC_KEY);
+  if (!manifest.localBundle) {
+    this.updateState = { ...this.updateState, message: '更新包已下载，正在校验并准备本机安装。' };
+    this.markSystemDirty();
+  }
+  const staging = await stageMacUpdate({ current: MAC_BUNDLE, packagePath, manifest, publicKey });
+  const requestPath = path.join(MAC_SESSION, 'update.json');
+  const temporaryPath = `${requestPath}.tmp`;
+  let handedOff = false;
+  try {
+    await fsp.writeFile(temporaryPath, JSON.stringify({
+      staging,
+      version: manifest.version,
+      packagePath
+    }), { flag: 'wx', mode: 0o600 });
+    if (this.draining || !this.shutdownHandler) throw new Error('后台服务正在退出。');
+    if (this.hasActiveJobs()) {
+      this.updateState = {
+        ...this.updateState, status: 'queued', queued: true,
+        message: '下载期间有媒体任务开始，待任务结束后将安装更新。'
+      };
+      this.markSystemDirty();
+      this.scheduleQueuedUpdateCheck();
+    } else {
+      fs.renameSync(temporaryPath, requestPath);
+      handedOff = true;
+      this.draining = true;
+      setTimeout(() => this.shutdownHandler('macOS 更新'), 250).unref();
+      this.updateState = {
+        ...this.updateState, status: 'applying', queued: false, downloadProgress: 100,
+        message: `已验证 ${manifest.version}，正在退出后台服务并重新启动应用。`
+      };
+      this.log('success', this.updateState.message);
+      this.markSystemDirty();
+    }
+  } finally {
+    if (!handedOff) {
+      await fsp.rm(temporaryPath, { force: true });
+      await fsp.rm(staging, { recursive: true, force: true });
+    }
+  }
+}
+
 function createManualUpdateMessage(manifest, packagePath) {
   const label = updatePackageLabel(manifest);
   const action = label === '安装器' ? '手动运行安装器' : '手动更新';
@@ -363,6 +428,10 @@ async function getUsableDownloadedPackage(manifest) {
 }
 
 async function fetchUpdateManifest(onStatus) {
+  if (MAC_MANAGED) {
+    const local = await readLocalMacUpdate(MAC_BUNDLE, localMacUpdateBundle(path.dirname(this.storePath)));
+    if (local && compareVersions(local.version, APP_VERSION) > 0) return local;
+  }
   const source = this.settings.updateManifestUrl || DEFAULT_UPDATE_MANIFEST_URL;
   const isOfficial = isDefaultUpdateSource(source, DEFAULT_UPDATE_MANIFEST_URL);
   const manifestAttempts = createUpdateDownloadSources(source, { officialSource: isOfficial });
@@ -447,6 +516,10 @@ async function fetchUpdateManifest(onStatus) {
         }
       }
     }
+  }
+  if (process.platform === 'darwin') {
+    const manifest = normalizeSignedMacManifest(payload, await fsp.readFile(MAC_PUBLIC_KEY));
+    return { ...manifest, officialSource: isOfficial };
   }
   const manifest = normalizeUpdateManifest(payload);
   manifest.officialSource = isOfficial;
@@ -571,6 +644,12 @@ async function loadLastUpdateStatus() {
         return;
       }
       this.log('success', version ? `已更新到 ${version}。` : '更新已完成。');
+      if (MAC_MANAGED) {
+        this.updateState = {
+          ...this.updateState, status: 'up-to-date', latestVersion: version,
+          message: `已更新到 ${APP_VERSION}。`, checkedAt: Date.now()
+        };
+      }
       await this.cleanupUpdateDownloads(status.packagePath);
       await fsp.rm(statusPath, { force: true });
     }
@@ -616,6 +695,7 @@ function getUpdateStatusPath() {
 }
 
 function getUpdateLogPath() {
+  if (MAC_MANAGED) return path.join(path.dirname(this.storePath), 'desktop.log');
   return path.join(this.getUpdateDir(), 'apply-update.log');
 }
 
@@ -768,13 +848,13 @@ async function requestManagedLinuxUpdateInternal(manifest, packagePath) {
 function scheduleAutomaticUpdateCheck(delayMs = AUTO_UPDATE_INTERVAL_MS) {
   clearTimeout(this.autoUpdateTimer);
   this.autoUpdateTimer = null;
-  if (!this.settings.autoUpdateEnabled || process.platform !== 'linux' || delayMs <= 0) {
+  if (!this.settings.autoUpdateEnabled || (process.platform !== 'linux' && !MAC_MANAGED) || delayMs <= 0) {
     return;
   }
   this.autoUpdateTimer = setTimeout(async () => {
     try {
       await this.checkUpdate();
-      if (this.updateState.manifest && compareVersions(this.updateState.latestVersion, APP_VERSION) > 0) {
+      if (hasUpdatePackage(this.updateState.manifest) && compareVersions(this.updateState.latestVersion, APP_VERSION) > 0) {
         await this.queueUpdateAfterJobs();
       }
     } catch (error) {

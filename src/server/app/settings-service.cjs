@@ -17,7 +17,7 @@ class SettingsService {
 
   createDefaultSettings() {
     return {
-      outputDir: path.join(os.homedir(), 'Videos', '哔哩录播2K'),
+      outputDir: path.join(os.homedir(), process.platform === 'darwin' ? 'Movies' : 'Videos', '哔哩录播2K'),
       cookie: '',
       pollIntervalSec: 15,
       targetQn: 15000,

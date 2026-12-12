@@ -196,11 +196,12 @@ export type UpdateState = {
   queued?: boolean;
   activeJobs?: boolean;
   autoApplySupported?: boolean;
+  macosManaged?: boolean;
   msixManaged?: boolean;
   manifest?: {
     version: string;
     tagName?: string;
-    packageType?: 'installer' | 'portable' | 'msix' | 'deb' | 'tarball';
+    packageType?: 'installer' | 'portable' | 'msix' | 'deb' | 'tarball' | 'macos-app';
     packageUrl: string;
     sha256?: string;
     installerArgs?: string[] | string;

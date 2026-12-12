@@ -34,7 +34,9 @@ test('native rolling reference retains a 21 ms video lead without admitting miss
     // moving text at the CUDA nearest-pixel coordinate, without a Scene filter.
     // Like the NVMM output, include a black frame at 0 then retain each
     // source picture's 21 ms + N/60 timestamp. Avoid AAC priming in the oracle.
-    await run(['-y', '-i', source, '-vf', "drawtext=font='Arial':fontfile='Arial\\:style=Regular':text='WIDE CLOCK':fontsize=52:fontcolor=white:borderw=2:bordercolor=black:x='floor(1000-700*t+0.5)':y=40,tpad=start=1:start_mode=add,settb=1/1000000,setpts='if(eq(N,0),0,((N-1)/60+0.021)/TB)'",
+    const arial = process.platform === 'darwin' ? "fontfile='/System/Library/Fonts/Supplemental/Arial.ttf'"
+      : "font='Arial':fontfile='Arial\\:style=Regular'";
+    await run(['-y', '-i', source, '-vf', `drawtext=${arial}:text='WIDE CLOCK':fontsize=52:fontcolor=white:borderw=2:bordercolor=black:x='floor(1000-700*t+0.5)':y=40,tpad=start=1:start_mode=add,settb=1/1000000,setpts='if(eq(N,0),0,((N-1)/60+0.021)/TB)'`,
       '-fps_mode', 'passthrough', '-enc_time_base:v', '1/1000000',
       '-c:v', 'ffv1', '-level', '3', '-an', candidate]);
     const blank = { ...graph, objects: [] };

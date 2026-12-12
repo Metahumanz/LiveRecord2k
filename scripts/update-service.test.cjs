@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -10,6 +11,45 @@ const test = require('node:test');
 
 const { LiveRecordService } = require('../src/server/app/service.cjs');
 const { UpdateService } = require('../src/server/app/update-service.cjs');
+const { normalizeSignedMacManifest } = require('../src/server/app/macos-update.cjs');
+
+test('macOS 更新只读取签名区里的匹配架构安装包', () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  const file = {
+    arch: 'arm64',
+    kind: 'macos-app',
+    name: 'bili-record-2k_99.0.0_macos_arm64.zip',
+    platform: 'darwin',
+    sha256: 'a'.repeat(64),
+    signing: 'local-identity',
+    url: 'https://example.com/verified-mac.zip'
+  };
+  const signed = {
+    app: 'bili-record-2k',
+    files: [file],
+    schemaVersion: 1,
+    tagName: 'v99.0.0',
+    version: '99.0.0'
+  };
+  const payload = {
+    schemaVersion: 3,
+    signatureAlgorithm: 'ed25519',
+    signature: crypto.sign(null, Buffer.from(JSON.stringify(signed)), privateKey).toString('base64'),
+    signed,
+    files: [{ ...file, url: 'https://example.com/unsigned-mac.zip' }]
+  };
+
+  const selected = normalizeSignedMacManifest(payload, publicKey, 'arm64');
+  assert.equal(selected.packageUrl, file.url);
+  assert.equal(selected.sha256, file.sha256);
+  assert.equal(selected.signing, 'local-identity');
+  assert.equal(selected.signature, payload.signature);
+  assert.equal(normalizeSignedMacManifest(payload, publicKey, 'x64').packageUrl, '');
+  assert.throws(() => normalizeSignedMacManifest({
+    ...payload,
+    signed: { ...signed, files: payload.files }
+  }, publicKey, 'arm64'), /签名验证失败/);
+});
 
 class FakeSseResponse extends EventEmitter {
   constructor() {
