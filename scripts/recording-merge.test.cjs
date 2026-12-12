@@ -928,8 +928,8 @@ test('chunked burns preserve a source video lead-in instead of pulling video ahe
   const assPath = path.join(tempDir, 'overlay.ass');
   const outputPath = path.join(tempDir, 'output.mp4');
   try {
-    // Deliberately model a real fMP4/HLS capture: audio begins at t=0 while
-    // the first decodable video frame appears one second later.
+    // Model a real fMP4/HLS capture with video starting one second after
+    // audio. Passthrough keeps FFmpeg from filling the gap with red frames.
     const input = await runCapturedProcess(
       ffmpegPath,
       [
@@ -939,7 +939,7 @@ test('chunked burns preserve a source video lead-in instead of pulling video ahe
         '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3',
         '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS+1/TB[v]',
         '-map', '[v]', '-map', '2:a', '-t', '3',
-        '-c:v', 'libx264', '-bf', '0', '-pix_fmt', 'yuv420p',
+        '-fps_mode', 'passthrough', '-c:v', 'libx264', '-bf', '0', '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-avoid_negative_ts', 'disabled', inputPath
       ],
       { timeoutMs: 20_000 }

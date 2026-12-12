@@ -11332,7 +11332,8 @@ try {
               container: getContainerFromPath(burnedPath),
               leadingAudioPaddingSec,
               includeAudio: true,
-              copyAudio
+              copyAudio,
+              endAtVideoEof: false
             })
           : createConcatCopyArgs({
               concatPath,
