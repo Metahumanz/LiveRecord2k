@@ -5,7 +5,7 @@ const path = require('node:path');
 const { clipSceneGraph } = require('./scene-graph.cjs');
 const { DESKTOP_CUDA_FILTER_THREADS, writeSceneFilterScript } = require('./scene-renderer.cjs');
 const { planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples, filterLayerCount,
-  MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS } = require('./desktop-scene-policy.cjs');
+  MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS, SINGLE_SAMPLE_MAX_SECONDS } = require('./desktop-scene-policy.cjs');
 const { verifySceneOutputFrame } = require('./scene-output-verifier.cjs');
 const { createBurnArgs, createConcatCopyArgs, createBurnEncodedVideoMuxArgs, formatFfmpegSeconds, writeConcatFile } = require('../recording/ffmpeg.cjs');
 const { parseFfmpegProgressTime, probeMediaFileInfo, probeMediaTimelineHealth, probeMediaClipTimelineInfo } = require('../shared/helpers.cjs');
@@ -289,6 +289,13 @@ async function runDesktopSceneExport(options) {
       verification.finalPixels = await verifySceneOutputFrame({ runJob, sourcePath: cleanPath, outputPath, ...filters,
         sourceStart: formatFfmpegSeconds(sampleSourceStart), time: sample.time, outputTime: sample.outputTime,
         graph: sampleGraph, directory, prefix: 'final', onChild, ffmpegPath, textMask: true });
+      // A short, unsegmented ASS clip uses selectSceneSample for both checks.
+      // Report the actual output pixels to the caller only when the reference
+      // seek and frame clock are identical. Keep the full check for long clips.
+      if (legacy && duration <= SINGLE_SAMPLE_MAX_SECONDS && !decoder?.normalizedFps &&
+          Number(formatFfmpegSeconds(sampleSourceStart)) === sampleSourceStart) {
+        verification.distributedPixels = [{ outputTime: sample.outputTime, pixels: verification.finalPixels }];
+      }
     }
     verification.decoder = activeDecoder;
     verification.softwareDecodeWindows = softwareDecodeWindows;

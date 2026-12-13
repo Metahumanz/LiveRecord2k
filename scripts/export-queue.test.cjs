@@ -90,3 +90,34 @@ test('a dequeued export remains visible while its Scene Graph is being prepared'
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('short ASS clips verify the encoded output once without a second service-level frame check', async (t) => {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-ass-clip-'));
+  const service = new LiveRecordService();
+  t.after(async () => {
+    clearTimeout(service.exportProgressClearTimer);
+    await fsp.rm(directory, { recursive: true, force: true });
+  });
+  const cleanPath = path.join(directory, '123_test_20260825_120000.clean.mp4');
+  const danmakuPath = path.join(directory, '123_test_20260825_120000.danmaku.jsonl');
+  const source = await runCapturedProcess(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=30:d=3',
+    '-f', 'lavfi', '-i', 'sine=d=3', '-c:v', 'libx264', '-c:a', 'aac', cleanPath
+  ], { timeoutMs: 20_000 });
+  assert.equal(source.status, 0, source.stderr);
+  await fsp.writeFile(danmakuPath, JSON.stringify({ type: 'danmaku', time: 0.1, text: 'Visible text', user: 'Test' }) + '\n');
+  service.ffmpegPath = ffmpegPath;
+  service.settings.outputDir = directory;
+  service.log = () => {};
+  const extraCheck = t.mock.method(service, 'verifyFinalSceneTextOutput');
+  const result = await service.runExportClipNow({
+    recording: { cleanPath, danmakuPath }, mode: 'burn', codec: 'libx264', stylePreset: 'minimal',
+    startTime: 0, endTime: 3, outputDir: directory
+  });
+  assert.equal(result.ok, true);
+  const verification = service.exportProgress.sceneVerification;
+  assert.equal(verification.pixels.ok, true);
+  assert.equal(verification.finalPixels.ok, true);
+  assert.notEqual(verification.finalPixels, verification.pixels);
+  assert.equal(extraCheck.mock.callCount(), 0);
+});
