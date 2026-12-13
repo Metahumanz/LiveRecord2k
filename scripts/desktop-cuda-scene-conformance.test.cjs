@@ -5,6 +5,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { resolveWindowsTestFfmpeg } = require('./windows-test-ffmpeg.cjs');
 const {
   CUDA_SCENE_CONFORMANCE_VERSION,
   DESKTOP_CUDA_SCENE_CONFORMANCE_PRESETS,
@@ -14,7 +15,8 @@ const { runDesktopCudaSceneConformance, collectDesktopCudaEnvironment } = requir
 
 test('desktop CUDA Scene pixels conform to CPU Scene and ASS fixtures', async (t) => {
   if (process.env.BR2K_DESKTOP_CUDA_CONFORMANCE !== '1') return t.skip('仅在本机 NVIDIA CUDA/NVENC 环境显式执行');
-  const ffmpeg = process.env.BR2K_DESKTOP_CUDA_FFMPEG || 'ffmpeg';
+  const override = process.env.BR2K_DESKTOP_CUDA_FFMPEG;
+  const ffmpeg = process.platform === 'win32' ? resolveWindowsTestFfmpeg(override) : override || 'ffmpeg';
   const environment = await collectDesktopCudaEnvironment({ ffmpegPath: ffmpeg });
   const report = await runDesktopCudaSceneConformance({
     ffmpegPath: ffmpeg,

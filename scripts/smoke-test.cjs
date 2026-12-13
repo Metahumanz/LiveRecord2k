@@ -1,9 +1,10 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const ffmpeg = require('ffmpeg-static');
+const { resolveWindowsTestFfmpeg } = require('./windows-test-ffmpeg.cjs');
 const { createAss } = require('../src/server/danmaku/ass.cjs');
 const { createAssFilter } = require('../src/server/recording/ffmpeg.cjs');
+const { ffmpegEnvironment } = require('../src/server/recording/fontconfig.cjs');
 
 const outDir = path.join(process.cwd(), 'smoke-output');
 const cleanPath = path.join(outDir, 'sample.clean.mp4');
@@ -23,6 +24,7 @@ main().catch((error) => {
 });
 
 async function main() {
+  const ffmpeg = process.platform === 'win32' ? resolveWindowsTestFfmpeg() : require('ffmpeg-static');
   await fs.mkdir(outDir, { recursive: true });
   await fs.rm(cleanPath, { force: true });
   await fs.rm(jsonlPath, { force: true });
@@ -32,7 +34,7 @@ async function main() {
     await fs.rm(preview.path, { force: true });
   }
 
-  run('generate clean mp4', [
+  run(ffmpeg, 'generate clean mp4', [
     '-hide_banner',
     '-y',
     '-f',
@@ -87,7 +89,7 @@ async function main() {
   await fs.writeFile(jsonlPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
   await fs.writeFile(assPath, createAss(events, { overlayMode: 'danmaku-gift', danmakuArea: 'half' }), 'utf8');
 
-  run('burn danmaku mp4', [
+  run(ffmpeg, 'burn danmaku mp4', [
     '-hide_banner',
     '-y',
     '-i',
@@ -108,7 +110,7 @@ async function main() {
   ]);
 
   for (const preview of previewFrames) {
-    run(`render overlay preview at ${preview.time}s`, [
+    run(ffmpeg, `render overlay preview at ${preview.time}s`, [
       '-hide_banner',
       '-y',
       '-ss',
@@ -133,8 +135,8 @@ async function main() {
   previews: ${previewFrames.map((preview) => preview.path).join('\n            ')}`);
 }
 
-function run(label, args) {
-  const result = spawnSync(ffmpeg, args, { stdio: 'inherit' });
+function run(ffmpeg, label, args) {
+  const result = spawnSync(ffmpeg, args, { stdio: 'inherit', env: ffmpegEnvironment() });
   if (result.status !== 0) {
     throw new Error(`${label} failed with code ${result.status}`);
   }
