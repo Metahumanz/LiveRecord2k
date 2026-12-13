@@ -10,6 +10,7 @@ const MAX_FILTER_LAYERS = 128;
 // of the number of CPU layers. Allow denser windows on this bounded path.
 const MAX_DESKTOP_CUDA_FILTER_LAYERS = 160;
 const AUTO_LONG_BURN_SECONDS = 300;
+const SINGLE_SAMPLE_MAX_SECONDS = 300;
 
 function selectDesktopScenePath(codec, preset, capability) {
   const admission = canUseDesktopCudaSceneProduction(capability, capability?.visualConformance,
@@ -122,7 +123,7 @@ function classifyDecodeFailure(error) {
 }
 
 function selectDistributedSceneSamples(graph, duration) {
-  if (duration <= 300) return [selectSceneSample(graph, duration)];
+  if (duration <= SINGLE_SAMPLE_MAX_SECONDS) return [selectSceneSample(graph, duration)];
   const targets = [0, duration * .25, duration * .5, duration * .75, duration];
   const best = targets.map(() => null);
   for (const object of graph.objects) {
@@ -140,5 +141,5 @@ function selectDistributedSceneSamples(graph, duration) {
 }
 
 module.exports = { LEGACY_PRESETS, MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS, MAX_SEGMENT_SECONDS, AUTO_LONG_BURN_SECONDS,
-  selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples,
+  SINGLE_SAMPLE_MAX_SECONDS, selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples,
   selectSceneReferenceRetrySamples, SCENE_REFERENCE_RETRY_RADIUS_SEC, classifyDecodeFailure };

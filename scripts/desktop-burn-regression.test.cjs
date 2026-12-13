@@ -160,6 +160,8 @@ test('dense legacy gifts fall back to verified ASS composition when the CUDA sam
     assert.equal(result.completedMediaSeconds, duration);
     assert.equal(result.pixels.ok, true);
     assert.equal(result.finalPixels.ok, true);
+    assert.deepEqual(result.distributedPixels, [{ outputTime: result.sample.outputTime, pixels: result.finalPixels }]);
+    assert.equal(result.distributedPixels[0].pixels, result.finalPixels, 'reuse the final output check, never the preflight');
     const output = await probeMediaFileInfo(ffmpeg, outputPath);
     assert.ok(Math.abs(output.durationSec - duration) <= 1 / videoInfo.fps);
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
