@@ -286,6 +286,39 @@ test('real valid videos with missing overlays fail preflight or final acceptance
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
+test('fractional-rate Scene chunks keep the frame at a rounded seek boundary, including builds without ffprobe', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-fractional-seek-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const ffmpeg = require('ffmpeg-static');
+  const service = new LiveRecordService();
+  service.settings.outputDir = directory;
+  service.ffmpegPath = ffmpeg;
+  service.ensurePlatformCjkFont = async () => {};
+  const cleanPath = path.join(directory, 'rate.clean.mp4');
+  const danmakuPath = path.join(directory, 'rate.danmaku.jsonl');
+  await runFfmpegJob(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=320x180:r=30000/1001:d=21',
+    '-vf', "drawbox=color=white:w=iw:h=ih:t=fill:enable='gte(n,600)'",
+    '-c:v', 'libx264', '-bf', '3', '-g', '90', '-pix_fmt', 'yuv420p', cleanPath]);
+  await fs.writeFile(danmakuPath, JSON.stringify({ type: 'danmaku', text: '帧边界', time: 0.4 }) + '\n');
+  const media = await probeMediaFileInfo(ffmpeg, cleanPath, { readFrameClock: true });
+  assert.ok(Math.abs(media.videoInfo.fps - 30000 / 1001) < 1e-8, JSON.stringify(media.videoInfo));
+  const job = await service.runExportClipNow({ mode: 'burn', cleanPath, danmakuPath, codec: 'libx264',
+    stylePreset: 'current', startTime: 0, endTime: 20.8 });
+  const sample = async (input, first) => {
+    const raw = path.join(directory, 'sample.gray');
+    await runFfmpegJob(ffmpeg, ['-v', 'error', '-y', '-i', input, '-vf',
+      `select='between(n,${first},${first + 1})',crop=32:32:20:120`,
+      '-vsync', '0', '-pix_fmt', 'gray', '-f', 'rawvideo', raw]);
+    const frames = await fs.readFile(raw);
+    assert.equal(frames.length, 2048);
+    assert.ok(frames[0] < 20 && frames[1024] > 235, '第 599 帧应为黑色，第 600 帧才切换成白色');
+  };
+  await sample(job.outputPath, 599);
+  const clip = await service.runExportClipNow({ mode: 'clean', preciseCut: true, cleanPath,
+    startTime: 19.987, endTime: 20.8 });
+  await sample(clip.outputPath, 0);
+});
+
 test('automatic long recordings stay out of the queue with all capture inputs preserved', async (t) => {
   if (process.platform !== 'win32') return t.skip('Windows 长录像暂停策略');
   const service = new LiveRecordService(); service.log = () => {};
@@ -328,13 +361,18 @@ test('segmented output keeps the source video clock when the first video frame f
         if (args.some(arg => arg.endsWith('final-reference.filter'))) {
           finalReferenceSeeks.push(Number(args[args.indexOf('-ss') + 1]));
         }
-        if (args.at(-1).endsWith('joined.mkv')) {
+        if (args.at(-1) === output) {
+          assert.equal(args[args.indexOf('-f') + 1], 'concat');
+          assert.equal(args[args.indexOf('-i') + 1], path.join(directory, 'chunks.concat'));
+          assert.equal(Number(args[args.indexOf('-t') + 1]), jobOptions.duration);
+          assert.ok(!args.includes('-shortest'), '保留旧版 FFmpeg 延迟输出的末尾视频包');
           assert.ok(!args.includes('-progress'), '拼接进度不会覆盖已经完成的渲染进度');
         }
         return jobOptions.runJob(args, stderr, options);
       }
     });
     assert.ok(report.sample.start > 0, '预检窗口从首个分段的中间开始');
+    await assert.rejects(fs.stat(path.join(directory, 'joined.mkv')), { code: 'ENOENT' });
     assert.deepEqual(finalReferenceSeeks, [0], '成片抽检从实际渲染分段的起点取参考帧');
     assert.equal(report.distributedPixels.length, 1);
     assert.equal(report.finalPixels.ok, true);
@@ -481,4 +519,79 @@ test('legacy CUDA ASS textures retain visible glyph alpha instead of disappearin
     assert.equal(alphas[0], 0, '默认 ASS 不写透明底的字形 alpha，CUDA 合成会完全不可见');
     assert.ok(alphas[1] > 100, '修复后必须存在可见字形 alpha');
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
+});
+
+test('interrupted desktop sample verification is a cancellation without retained diagnostic media', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-sample-cancel-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const ffmpeg = require('ffmpeg-static');
+  const input = path.join(__dirname, '../assets/jetson-self-test/h264-sample.mp4');
+  const service = new LiveRecordService();
+  const events = [{ type: 'danmaku', time: 0, text: '取消测试' }];
+  const sceneOptions = { stylePreset: 'minimal', overlayMode: 'danmaku', videoInfo: { width: 320, height: 180 } };
+  let cancelled = false;
+  await assert.rejects(runDesktopSceneExport({
+    graph: buildSceneGraph(events, sceneOptions), events, cleanPath: input, duration: 2, fps: 30,
+    codec: 'libx264', container: 'mp4', directory, outputPath: path.join(directory, 'result.mp4'),
+    policy: selectDesktopScenePath('libx264', 'minimal', null), sceneOptions, ffmpegPath: ffmpeg,
+    writeLegacyAss: service.writeLegacySceneCompatibilityAss.bind(service),
+    runFallback: async job => {
+      const args = job.createArgs('software');
+      await fs.copyFile(input, args.at(-1));
+      return 'software';
+    },
+    runJob: async () => { cancelled = true; throw new Error('FFmpeg SIGTERM'); },
+    isCancelled: () => cancelled
+  }), error => error.code === 'BR2K_MEDIA_CANCELLED' && !error.diagnosticDirectory);
+  await assert.rejects(fs.stat(path.join(directory, 'failure.json')), { code: 'ENOENT' });
+});
+
+test('time-indexed Scene windows keep painter order, held events and text keyframes at cuts', () => {
+  const { createSceneWindowReader } = require('../src/server/danmaku/desktop-scene-policy.cjs');
+  const graph = buildSceneGraph([{ type: 'danmaku', time: 0, text: '原文' }], { stylePreset: 'current' });
+  const sample = graph.objects.find(row => row.type === 'Text');
+  graph.objects = Array.from({ length: 500 }, (_, i) => {
+    const start = (i * 37) % 100;
+    return { ...sample, id: 'o-' + i, start, end: start + (i % 11 ? 4 : 60),
+      props: { ...sample.props, textKeyframes: [{ time: start + 1, text: '1' }, { time: start + 3, text: '2' }] } };
+  });
+  const read = createSceneWindowReader(graph);
+  for (const [start, end] of [[0, 20], [2, 4], [4, 7], [48.12, 55.5], [81, 83], [7, 11]]) {
+    const expected = clipSceneGraph(graph, start, end, { shiftTime: true });
+    const subset = { ...graph, objects: read(start, end) };
+    assert.deepEqual(clipSceneGraph(subset, start, end, { shiftTime: true }), expected);
+    assert.equal(filterLayerCount(subset, { windowStart: start, windowEnd: end }), filterLayerCount(expected));
+  }
+});
+
+test('an oversized rolling sample uses its smaller real window without dropping objects', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-split-preflight-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const input = path.join(__dirname, '../assets/jetson-self-test/h264-sample.mp4');
+  const graph = buildSceneGraph([{ type: 'danmaku', time: 0, text: '样本' }], {
+    stylePreset: 'current', videoInfo: { width: 320, height: 180, fps: 30 }
+  });
+  const sample = graph.objects.find(row => row.type === 'Text');
+  graph.objects = Array.from({ length: 144 }, (_, i) => ({
+    ...sample, id: 'object-' + i, animations: [], frame: { ...sample.frame, x: 40, y: 25 },
+    start: i < 72 ? 0 : 1, end: i < 72 ? 1 : 2
+  }));
+  assert.equal(filterLayerCount(graph), 144);
+  const segments = planDesktopSceneSegments(graph, 2, 30);
+  assert.equal(segments.length, 2);
+  let started = 0;
+  await assert.rejects(runDesktopSceneExport({
+    graph, events: [], duration: 2, fps: 30, cleanPath: input, outputPath: path.join(directory, 'out.mp4'),
+    codec: 'libx264', container: 'mp4', ffmpegPath: require('ffmpeg-static'), directory,
+    policy: selectDesktopScenePath('libx264', 'current', null),
+    runFallback: async job => {
+      started++;
+      const args = job.createArgs('software');
+      assert.equal(Number(args[args.indexOf('-t') + 1]), 1);
+      const filters = await fs.readFile(args[args.indexOf('-filter_complex_script') + 1], 'utf8');
+      assert.equal((filters.match(/drawtext=/g) || []).length, 72);
+      throw Object.assign(new Error('preflight reached'), { code: 'TEST_ENCODER_REACHED' });
+    }
+  }), { code: 'TEST_ENCODER_REACHED' });
+  assert.equal(started, 1);
 });

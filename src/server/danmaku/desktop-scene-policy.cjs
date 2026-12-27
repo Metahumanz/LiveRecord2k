@@ -1,7 +1,7 @@
 'use strict';
 
 const { canUseDesktopCudaSceneProduction } = require('./gpu-scene-conformance.cjs');
-const { clipSceneGraph, evaluateSceneObject } = require('./scene-graph.cjs');
+const { assertSceneGraph, evaluateSceneObject } = require('./scene-graph.cjs');
 
 const LEGACY_PRESETS = new Set(['h5-card', 'bubble', 'minimal']);
 const MAX_SEGMENT_SECONDS = 20;
@@ -29,15 +29,45 @@ function selectDesktopScenePath(codec, preset, capability) {
   };
 }
 
-function filterLayerCount(graph, { legacyAss = false } = {}) {
+function filterLayerCount(graph, { legacyAss = false, windowStart = -Infinity, windowEnd = Infinity } = {}) {
   return graph.objects.reduce((total, object) => {
-    if (object.render === false || object.end <= object.start) return total;
+    const start = Math.max(object.start, windowStart);
+    const end = Math.min(object.end, windowEnd);
+    if (object.render === false || end <= start) return total;
     // The ASS filter renders the legacy layout. Only raster emoji use an
     // additional FFmpeg overlay in the software compatibility path.
     if (legacyAss) return total + Number(object.type === 'Image');
-    if (object.type === 'Text') return total + 1 + (object.props?.textKeyframes?.length || 0);
+    if (object.type === 'Text') {
+      // Keyframes at or before the cut have already become the base text.
+      const changes = object.props?.textKeyframes || [];
+      return total + 1 + changes.reduce((count, frame) => count + Number(frame.time > start && frame.time < end), 0);
+    }
     return total + (Number(object.style?.shadow?.opacity) > 0 ? 2 : 1);
   }, 0);
+}
+
+// Scene order is painter order, not time order. Advance a separate index
+// while retaining long-lived cards and the original order inside each window.
+function createSceneWindowReader(graph) {
+  assertSceneGraph(graph);
+  const { objects } = graph;
+  const byStart = objects.map((_, index) => index).sort((a, b) => objects[a].start - objects[b].start);
+  let cursor = 0;
+  let active = [];
+  let lastStart = -Infinity;
+  return (start, end) => {
+    if (start < lastStart) {
+      cursor = 0;
+      active = [];
+    }
+    lastStart = start;
+    active = active.filter(index => objects[index].end >= start);
+    while (cursor < byStart.length && objects[byStart[cursor]].start <= end) {
+      const index = byStart[cursor++];
+      if (objects[index].end >= start) active.push(index);
+    }
+    return active.filter(index => objects[index].start <= end).sort((a, b) => a - b).map(index => objects[index]);
+  };
 }
 
 function planDesktopSceneSegments(graph, duration, fps = 30, options = {}) {
@@ -46,13 +76,14 @@ function planDesktopSceneSegments(graph, duration, fps = 30, options = {}) {
   const maxFrames = Math.max(1, Math.floor((options.maxSeconds || MAX_SEGMENT_SECONDS) * frameRate));
   const limit = options.maxLayers || MAX_FILTER_LAYERS;
   const segments = [];
+  const readWindow = createSceneWindowReader(graph);
   let firstFrame = 0;
   while (firstFrame < frameCount) {
     let lastFrame = Math.min(frameCount, firstFrame + maxFrames);
-    let clipped;
+    const windowStart = firstFrame / frameRate;
+    const objects = readWindow(windowStart, lastFrame / frameRate);
     while (true) {
-      clipped = clipSceneGraph(graph, firstFrame / frameRate, lastFrame / frameRate, { shiftTime: true });
-      if (filterLayerCount(clipped, options) <= limit) break;
+      if (filterLayerCount({ objects }, { ...options, windowStart, windowEnd: lastFrame / frameRate }) <= limit) break;
       if (lastFrame - firstFrame <= 1) {
         const error = new Error(`Scene 单帧滤镜对象超过资源上限 ${limit}，已停止；请降低弹幕密度。`);
         error.code = 'BR2K_SCENE_RESOURCE_LIMIT';
@@ -141,5 +172,6 @@ function selectDistributedSceneSamples(graph, duration) {
 }
 
 module.exports = { LEGACY_PRESETS, MAX_FILTER_LAYERS, MAX_DESKTOP_CUDA_FILTER_LAYERS, MAX_SEGMENT_SECONDS, AUTO_LONG_BURN_SECONDS,
-  SINGLE_SAMPLE_MAX_SECONDS, selectDesktopScenePath, filterLayerCount, planDesktopSceneSegments, selectSceneSample, selectDistributedSceneSamples,
+  SINGLE_SAMPLE_MAX_SECONDS, selectDesktopScenePath, filterLayerCount, createSceneWindowReader, planDesktopSceneSegments,
+  selectSceneSample, selectDistributedSceneSamples,
   selectSceneReferenceRetrySamples, SCENE_REFERENCE_RETRY_RADIUS_SEC, classifyDecodeFailure };

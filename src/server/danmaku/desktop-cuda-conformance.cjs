@@ -43,7 +43,10 @@ const SCENARIOS = [
 
 function defaultRunProcess(command, args) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { windowsHide: true, env: ffmpegEnvironment(), stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(command, args, {
+      windowsHide: true, env: ffmpegEnvironment(), stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: 30_000, killSignal: 'SIGKILL'
+    });
     let stderr = '';
     child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-16000); });
     child.on('error', reject);
@@ -137,7 +140,12 @@ async function collectDesktopCudaEnvironment(options = {}) {
 
 async function runDesktopCudaSceneConformance(options = {}) {
   const ffmpeg = String(options.ffmpegPath || 'ffmpeg');
-  const runProcess = options.runProcess || defaultRunProcess;
+  const runProcess = (command, args) => {
+    if (options.shouldYield?.()) {
+      throw Object.assign(new Error('媒体任务优先，稍后重新执行 CUDA 视觉自检。'), { code: 'BR2K_PROBE_DEFERRED' });
+    }
+    return (options.runProcess || defaultRunProcess)(command, args);
+  };
   const directory = options.workDir || await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-desktop-cuda-conformance-'));
   const ownsDirectory = !options.workDir;
   const report = {
@@ -200,6 +208,7 @@ async function runDesktopCudaSceneConformance(options = {}) {
     report.reason = report.passed ? '' : '至少一组 CPU 参考与桌面 CUDA Scene 像素一致性测试未通过。';
     return report;
   } catch (error) {
+    if (error.code === 'BR2K_PROBE_DEFERRED') report.deferred = true;
     report.reason = String(error?.message || error);
     return report;
   } finally {

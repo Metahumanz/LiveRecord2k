@@ -16,6 +16,7 @@
 #define MUTEX_NAME L"Local\\BiliRecord2K.Tray"
 #define WM_TRAYICON (WM_APP + 1)
 #define WM_TRAY_POLL_COMPLETE (WM_APP + 2)
+#define WM_TRAY_SHUTDOWN_COMPLETE (WM_APP + 3)
 #define TIMER_POLL 1
 #define TIMER_NOTIFICATION 3
 #define TRAY_UID 1
@@ -48,6 +49,8 @@ static HANDLE g_service_process;
 static int g_port = DEFAULT_PORT;
 static DWORD g_last_notification_seq = 0;
 static DWORD g_last_open_tick = 0;
+static DWORD g_shutdown_started = 0;
+static int g_shutting_down = 0;
 static volatile LONG g_poll_in_progress = 0;
 static wchar_t g_notification_title[128] = L"";
 static wchar_t g_notification_message[256] = L"";
@@ -110,7 +113,7 @@ static void show_error(const wchar_t *message, DWORD code) {
 }
 
 static int read_text_file(const wchar_t *path, char *buffer, DWORD capacity) {
-  HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (file == INVALID_HANDLE_VALUE) {
     return 0;
   }
@@ -125,32 +128,27 @@ static int read_text_file(const wchar_t *path, char *buffer, DWORD capacity) {
 }
 
 static int parse_saved_port(void) {
-  wchar_t appdata[MAX_PATH];
-  if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) {
-    return DEFAULT_PORT;
+  // The cookie alone can exceed 8 KiB. The settings object precedes the
+  // room and recording history, so a bounded prefix avoids reading it all.
+  wchar_t appdata[COMMAND_CAPACITY], settings_path[COMMAND_CAPACITY];
+  DWORD length = GetEnvironmentVariableW(L"BILI_RECORD_CONFIG_DIR", appdata, COMMAND_CAPACITY);
+  if (!length) length = GetEnvironmentVariableW(L"APPDATA", appdata, COMMAND_CAPACITY);
+  if (!length || length >= COMMAND_CAPACITY - 48) return DEFAULT_PORT;
+  char buffer[128 * 1024];
+  for (int backup = 0; backup <= 1; backup++) {
+    swprintf(settings_path, COMMAND_CAPACITY, L"%ls\\BiliRecord2K\\settings.json%ls", appdata, backup ? L".backup" : L"");
+    if (!read_text_file(settings_path, buffer, sizeof(buffer))) continue;
+    const char *key = strstr(buffer, "\"serverPort\"");
+    const char *colon = key ? strchr(key, ':') : NULL;
+    if (!colon) continue;
+    char *end = NULL;
+    long port = strtol(colon + 1, &end, 10);
+    if (port >= 1 && port <= 65535 && end && strchr(",} \t\r\n", *end)) return (int)port;
   }
-
-  wchar_t settings_path[MAX_PATH];
-  swprintf(settings_path, MAX_PATH, L"%ls\\BiliRecord2K\\settings.json", appdata);
-
-  char buffer[8192];
-  if (!read_text_file(settings_path, buffer, sizeof(buffer))) {
-    return DEFAULT_PORT;
-  }
-
-  const char *key = strstr(buffer, "\"serverPort\"");
-  if (!key) {
-    return DEFAULT_PORT;
-  }
-  const char *colon = strchr(key, ':');
-  if (!colon) {
-    return DEFAULT_PORT;
-  }
-  int port = atoi(colon + 1);
-  if (port < 1 || port > 65535) {
-    return DEFAULT_PORT;
-  }
-  return port;
+  wchar_t configured[16];
+  length = GetEnvironmentVariableW(L"BILI_RECORD_PORT", configured, 16);
+  int port = length && length < 16 ? _wtoi(configured) : 0;
+  return port >= 1 && port <= 65535 ? port : DEFAULT_PORT;
 }
 
 static int resolve_port_from_args(void) {
@@ -231,8 +229,8 @@ static void configure_http_timeouts(HINTERNET internet) {
   InternetSetOptionW(internet, INTERNET_OPTION_RECEIVE_TIMEOUT, &receive_timeout, sizeof(receive_timeout));
 }
 
-static int http_get_path(const wchar_t *path, char *buffer, DWORD capacity) {
-  HINTERNET internet = InternetOpenW(APP_NAME, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+static int http_tray_request(const wchar_t *path, char *buffer, DWORD capacity, int post) {
+  HINTERNET internet = InternetOpenW(APP_NAME, INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
   if (!internet) {
     return 0;
   }
@@ -242,39 +240,33 @@ static int http_get_path(const wchar_t *path, char *buffer, DWORD capacity) {
     InternetCloseHandle(internet);
     return 0;
   }
-  HINTERNET request = HttpOpenRequestW(connect, L"GET", path, NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+  HINTERNET request = HttpOpenRequestW(connect, post ? L"POST" : L"GET", path, NULL, NULL, NULL,
+    INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_AUTO_REDIRECT | INTERNET_FLAG_NO_COOKIES, 0);
   if (!request) {
     InternetCloseHandle(connect);
     InternetCloseHandle(internet);
     return 0;
   }
-  BOOL sent = HttpSendRequestW(request, NULL, 0, NULL, 0);
-  int ok = sent && http_read_all(request, buffer, capacity);
+  const wchar_t *headers = L"Content-Type: application/json\r\n";
+  BOOL sent = HttpSendRequestW(request, post ? headers : NULL, post ? (DWORD)wcslen(headers) : 0,
+    post ? (LPVOID)"{}" : NULL, post ? 2 : 0);
+  DWORD status = 0, size = sizeof(status);
+  int ok = sent && HttpQueryInfoW(request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL)
+    && status == 200 && http_read_all(request, buffer, capacity);
   InternetCloseHandle(request);
   InternetCloseHandle(connect);
   InternetCloseHandle(internet);
   return ok;
 }
 
-static void http_post_shutdown(void) {
-  HINTERNET internet = InternetOpenW(APP_NAME, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-  if (!internet) {
-    return;
-  }
-  configure_http_timeouts(internet);
-  HINTERNET connect = InternetConnectW(internet, L"127.0.0.1", (INTERNET_PORT)g_port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
-  if (!connect) {
-    InternetCloseHandle(internet);
-    return;
-  }
-  HINTERNET request = HttpOpenRequestW(connect, L"POST", L"/api/system/shutdown", NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
-  if (request) {
-    const char *body = "{}";
-    HttpSendRequestW(request, L"Content-Type: application/json\r\n", (DWORD)-1, (LPVOID)body, 2);
-    InternetCloseHandle(request);
-  }
-  InternetCloseHandle(connect);
-  InternetCloseHandle(internet);
+static int http_get_path(const wchar_t *path, char *buffer, DWORD capacity) {
+  return http_tray_request(path, buffer, capacity, 0) && strncmp(buffer, "seq=", 4) == 0;
+}
+
+static int http_post_shutdown(void) {
+  char response[1024];
+  if (!http_get_path(L"/api/tray/state", response, sizeof(response))) return 0;
+  return http_tray_request(L"/api/system/shutdown", response, sizeof(response), 1);
 }
 
 static int get_line_value(const char *response, const char *key, char *out, size_t out_size) {
@@ -618,16 +610,24 @@ static void remove_tray_icon(void) {
   }
 }
 
+static DWORD WINAPI shutdown_thread(LPVOID parameter) {
+  int sent = http_post_shutdown();
+  PostMessageW((HWND)parameter, WM_TRAY_SHUTDOWN_COMPLETE, (WPARAM)sent, 0);
+  return 0;
+}
+
 static void exit_program(HWND hwnd) {
-  KillTimer(hwnd, TIMER_POLL);
-  http_post_shutdown();
-  if (g_service_process) {
-    WaitForSingleObject(g_service_process, 120000);
-    CloseHandle(g_service_process);
-    g_service_process = NULL;
+  if (g_shutting_down) return;
+  HANDLE worker = CreateThread(NULL, 0, shutdown_thread, hwnd, 0, NULL);
+  if (!worker) {
+    show_error(L"无法请求后台服务退出。", GetLastError());
+    return;
   }
-  remove_tray_icon();
-  DestroyWindow(hwnd);
+  CloseHandle(worker);
+  g_shutting_down = 1;
+  g_shutdown_started = GetTickCount();
+  update_tray_tip(L"哔哩录播 2K | 正在保存录像并退出");
+  SetTimer(hwnd, TIMER_POLL, 250, NULL);
 }
 
 static void exit_tray_only(HWND hwnd) {
@@ -644,7 +644,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
   switch (message) {
     case WM_TIMER:
       if (wparam == TIMER_POLL) {
-        start_tray_poll(hwnd);
+        if (!g_shutting_down) {
+          start_tray_poll(hwnd);
+        } else if (!g_service_process || WaitForSingleObject(g_service_process, 0) == WAIT_OBJECT_0) {
+          exit_tray_only(hwnd);
+        } else if (GetTickCount() - g_shutdown_started >= 120000) {
+          g_shutting_down = 0;
+          SetTimer(hwnd, TIMER_POLL, 2000, NULL);
+          show_app_notification(L"后台仍在收尾", L"已保留后台进程，请检查录像状态后再退出。");
+        }
       } else if (wparam == TIMER_NOTIFICATION) {
         KillTimer(hwnd, TIMER_NOTIFICATION);
         if (g_notification_popup) {
@@ -652,9 +660,21 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         }
       }
       return 0;
+    case WM_TRAY_SHUTDOWN_COMPLETE:
+      if (!wparam && g_shutting_down && g_service_process &&
+          WaitForSingleObject(g_service_process, 0) == WAIT_TIMEOUT) {
+        g_shutting_down = 0;
+        SetTimer(hwnd, TIMER_POLL, 2000, NULL);
+        show_app_notification(L"后台暂时无法连接", L"请确认服务端口与运行状态，稍后重试退出。");
+      }
+      return 0;
     case WM_TRAY_POLL_COMPLETE: {
       TrayPollResult *result = (TrayPollResult *)lparam;
       InterlockedExchange(&g_poll_in_progress, 0);
+      if (g_shutting_down) {
+        if (result) HeapFree(GetProcessHeap(), 0, result);
+        return 0;
+      }
       if (result && result->ok) {
         apply_tray_state_response(result->response);
       } else {
@@ -798,6 +818,32 @@ static int start_service(const wchar_t *app_dir) {
   return 1;
 }
 
+// The installer extracts its own helper even when upgrading an older tray.
+// Match the full image path first: a portable copy in another directory
+// owns a different service and must not be stopped by this installation.
+static int request_installed_shutdown(const wchar_t *expected_path) {
+  HWND tray = FindWindowW(L"BiliRecord2KTrayWindow", APP_NAME);
+  if (!tray) return 2;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(tray, &pid);
+  if (!pid) return 2;
+  HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return 2;
+  wchar_t actual_path[COMMAND_CAPACITY];
+  DWORD length = COMMAND_CAPACITY;
+  int result = 2;
+  if (QueryFullProcessImageNameW(process, 0, actual_path, &length)) {
+    if (_wcsicmp(actual_path, expected_path) != 0) {
+      result = 0;
+    } else if (PostMessageW(tray, WM_COMMAND, MENU_EXIT, 0) &&
+               WaitForSingleObject(process, 120000) == WAIT_OBJECT_0) {
+      result = 0;
+    }
+  }
+  CloseHandle(process);
+  return result;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int show) {
   (void)previous;
   (void)command;
@@ -806,11 +852,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
   g_port = resolve_port_from_args();
 
   if (has_command_line_arg(L"--request-shutdown")) {
-    http_post_shutdown();
-    for (int attempt = 0; attempt < 220; attempt++) {
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc == 3 && wcscmp(argv[1], L"--request-shutdown") == 0 && argv[2][0] != L'-') {
+      int result = request_installed_shutdown(argv[2]);
+      LocalFree(argv);
+      return result;
+    }
+    if (argv) LocalFree(argv);
+    if (!http_post_shutdown()) return 2;
+    DWORD started = GetTickCount();
+    while (GetTickCount() - started < 120000) {
       char response[256];
       Sleep(500);
-      if (!http_get_path(L"/api/state", response, sizeof(response))) {
+      if (!http_get_path(L"/api/tray/state", response, sizeof(response))) {
         return 0;
       }
     }

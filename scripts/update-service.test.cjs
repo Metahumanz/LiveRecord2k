@@ -281,3 +281,153 @@ test('自动更新定时器会执行一次检查，并在关闭后彻底释放',
     assert.equal(checkCount, 1);
   });
 });
+
+test('a recording that starts during a managed download defers install and reuses the verified package', async t => {
+  await withPlatform('linux', async () => {
+    const service = new LiveRecordService();
+    t.after(() => clearTimeout(service.queuedUpdateTimer));
+    setAvailableUpdate(service);
+    let busy = false, installed = 0, downloads = 0;
+    service.hasActiveJobs = () => busy;
+    service.usesMsixAppInstallerUpdate = () => false;
+    service.supportsManagedLinuxUpdate = () => true;
+    service.getUsableDownloadedPackage = async () => service.updateState.packagePath || '';
+    service.downloadUpdatePackage = async () => { downloads++; busy = true; return '/tmp/local-fixture.deb'; };
+    service.requestManagedLinuxUpdate = async () => { installed++; return { existing: false }; };
+    const deferred = await service.applyUpdate();
+    assert.equal(deferred.update.status, 'queued');
+    assert.equal(deferred.update.queued, true);
+    assert.equal(installed, 0);
+    assert.equal(downloads, 1);
+    service.scheduleQueuedUpdateCheck(5);
+    await delay(30);
+    assert.equal(installed, 0);
+    assert.ok(service.queuedUpdateTimer, 'a busy recheck must schedule another check');
+    busy = false;
+    service.scheduleQueuedUpdateCheck(5);
+    await delay(35);
+    assert.equal(installed, 1);
+    assert.equal(downloads, 1);
+    assert.equal(service.updateState.status, 'applying');
+    assert.equal(service.updateState.queued, false);
+  });
+});
+
+test('an update check for a different version does not reuse a previous manually downloaded package', async () => {
+  const service = new LiveRecordService();
+  setAvailableUpdate(service, createManifest('98.0.0'));
+  service.updateState.packagePath = 'old-version.zip';
+  service.fetchUpdateManifest = async () => createManifest('99.0.0');
+  await service.checkUpdate();
+  assert.equal(service.updateState.packagePath, '');
+});
+
+test('simultaneous checks share discovery and late responses from an old source cannot take over', async () => {
+  const service = new LiveRecordService();
+  service.ensureRecordingOutputRootReady = async () => true;
+  service.saveStore = async () => {};
+  service.refreshOutputDiskSpace = async () => {};
+  const first = Promise.withResolvers();
+  let requests = 0;
+  service.fetchUpdateManifest = () => ++requests === 1 ? first.promise : Promise.resolve(createManifest('98.0.0'));
+  const old = service.checkUpdate();
+  const simultaneous = service.checkUpdate();
+  assert.equal(requests, 1);
+  await service.saveSettings({ updateManifestUrl: 'https://example.org/another.json' });
+  assert.equal(service.updateState.status, 'idle');
+  await service.checkUpdate();
+  first.resolve(createManifest('99.0.0'));
+  await Promise.all([old, simultaneous]);
+  assert.equal(requests, 2);
+  assert.equal(service.updateState.latestVersion, '98.0.0');
+  assert.equal(service.updateState.status, 'available');
+  assert.equal(service.updateCheckPromise, null);
+});
+
+test('a queued update cannot act on a different source selected during discovery', async () => {
+  const service = new LiveRecordService();
+  const discovery = Promise.withResolvers();
+  service.hasActiveJobs = () => true;
+  service.fetchUpdateManifest = () => discovery.promise;
+  const queued = service.queueUpdateAfterJobs();
+  service.updateService.sourceChanged();
+  const replacement = setAvailableUpdate(service, createManifest('98.0.0'));
+  discovery.resolve(createManifest('99.0.0'));
+  await queued;
+  assert.equal(service.updateState.status, 'available');
+  assert.equal(service.updateState.queued, false);
+  assert.equal(service.updateState.manifest, replacement);
+});
+
+test('checks require an applicable package and keep local macOS bundles eligible', async () => {
+  const service = new LiveRecordService();
+  service.fetchUpdateManifest = async () => ({ version: '99.0.0', packageUrl: '' });
+  await service.checkUpdate();
+  assert.equal(service.updateState.status, 'up-to-date');
+  service.fetchUpdateManifest = async () => ({ version: '99.0.0', localBundle: 'Test.app' });
+  await service.checkUpdate();
+  assert.equal(service.updateState.status, 'available');
+});
+
+test('downloads wait for discovery, share one transfer and discard its result after a source change', async () => {
+  const service = new LiveRecordService();
+  service.usesMsixAppInstallerUpdate = () => false;
+  service.getUsableDownloadedPackage = async () => '';
+  const transfer = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const discovery = Promise.withResolvers();
+  let downloads = 0;
+  setAvailableUpdate(service, createManifest('97.0.0'));
+  service.fetchUpdateManifest = () => discovery.promise;
+  service.downloadUpdatePackage = async manifest => {
+    downloads++;
+    started.resolve(manifest.version);
+    return transfer.promise;
+  };
+  const check = service.checkUpdate();
+  const download = service.downloadUpdateOnly();
+  const duplicate = service.downloadUpdateOnly();
+  discovery.resolve(createManifest('98.0.0'));
+  assert.equal(await started.promise, '98.0.0');
+  service.updateService.sourceChanged();
+  transfer.resolve('obsolete.zip');
+  await Promise.all([check, download, duplicate]);
+  assert.equal(downloads, 1);
+  assert.equal(service.updateState.status, 'idle');
+  assert.equal(service.updateState.packagePath, '');
+  assert.equal(service.updateState.manifest, null);
+  assert.equal(service.updateDownloadPromise, null);
+});
+
+test('downloaded packages are checked before replacing a previously valid local package', async t => {
+  const https = require('node:https');
+  const { Readable } = require('node:stream');
+  const { createHash } = require('node:crypto');
+  const { downloadFile } = require('../src/server/shared/helpers.cjs');
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-staged-update-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const target = path.join(dir, 'package.zip');
+  await fsp.writeFile(target, 'old');
+  let input = 'damaged';
+  t.mock.method(require('node:dns').promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }]);
+  t.mock.method(https, 'request', (_options, callback) => {
+    const request = new EventEmitter();
+    request.setTimeout = () => {};
+    request.end = () => {
+      const response = Readable.from([Buffer.from(input)]);
+      response.statusCode = 200;
+      response.headers = { 'content-length': String(input.length) };
+      callback(response);
+    };
+    return request;
+  });
+  const download = () => downloadFile('https://example.org/fixture.zip', target, null, {
+    sha256: createHash('sha256').update('good').digest('hex')
+  });
+  await assert.rejects(download(), /SHA256/);
+  assert.equal(await fsp.readFile(target, 'utf8'), 'old');
+  input = 'good';
+  await download();
+  assert.equal(await fsp.readFile(target, 'utf8'), 'good');
+  assert.deepEqual(await fsp.readdir(dir), ['package.zip']);
+});

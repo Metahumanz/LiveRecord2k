@@ -4,6 +4,7 @@
 // target: semantic Scene data stays untouched and the compiler reports the
 // effects it had to approximate (notably raster avatars).
 
+const fs = require('node:fs/promises');
 const { buildSceneGraph, assertSceneGraph, evaluateSceneObject } = require('./scene-graph.cjs');
 
 function assNumber(value) {
@@ -13,10 +14,10 @@ function assNumber(value) {
 
 function assTime(value) {
   const total = Math.max(0, Number(value) || 0);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  return String(hours) + ':' + String(minutes).padStart(2, '0') + ':' + seconds.toFixed(2).padStart(5, '0');
+  const seconds = (total % 60).toFixed(2);
+  const minutes = Math.floor(total / 60) + Number(seconds === '60.00');
+  return Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0') + ':' +
+    (seconds === '60.00' ? '00.00' : seconds.padStart(5, '0'));
 }
 
 function assEscape(value) {
@@ -190,7 +191,7 @@ function renderShape(object, segment, path, degradation) {
   return dialogue(object.zIndex || 10, segment.start, segment.end, 'SceneShape', '{' + tags.join('') + '}' + path);
 }
 
-function compileSceneToAss(graph, options) {
+function* sceneAssLines(graph, options, summary) {
   assertSceneGraph(graph);
   const source = options || {};
   const font = String(graph.style && graph.style.fontFamily || source.fontFamily || 'Arial').replace(/[,{}\\]/g, '');
@@ -210,34 +211,65 @@ function compileSceneToAss(graph, options) {
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
   ];
+  yield lines.join('\n');
   const degradation = new Set();
-  const visible = graph.objects.filter((object) => object.render !== false).slice().sort((left, right) => Number(left.zIndex || 0) - Number(right.zIndex || 0) || String(left.id).localeCompare(String(right.id)));
+  const visible = graph.objects.filter((object) => object.render !== false).sort((left, right) => Number(left.zIndex || 0) - Number(right.zIndex || 0) || String(left.id).localeCompare(String(right.id)));
+  const shapes = new Map();
   for (const object of visible) {
+    let shape;
     for (const segment of objectSegments(object)) {
       if (object.type === 'Text') {
-        lines.push(renderText(object, segment));
+        yield renderText(object, segment);
         continue;
       }
       if (object.type === 'Image') {
         degradation.add('emoji-raster');
-        lines.push(renderText({ ...object, props: { text: object.props.alt || '表情', fontSize: object.frame.height } }, segment));
+        yield renderText({ ...object, props: { text: object.props.alt || '表情', fontSize: object.frame.height } }, segment);
         continue;
       }
-      if (object.type === 'Avatar') {
-        if (object.props && object.props.assetId) degradation.add('avatar-raster');
-        lines.push(renderShape(object, segment, ellipsePath(object.frame.width, object.frame.height), degradation));
-        continue;
+      if (!shape) {
+        const avatar = object.type === 'Avatar';
+        if (!avatar && !['Card', 'Rect', 'SuperChat', 'Gift'].includes(object.type)) continue;
+        if (avatar && object.props?.assetId) degradation.add('avatar-raster');
+        const { width, height } = object.frame;
+        const radius = Number(object.style?.cornerRadius || 0);
+        const key = [avatar, width, height, radius].join('|');
+        shape = shapes.get(key);
+        if (!shape) {
+          shape = avatar ? ellipsePath(width, height) : roundedRectPath(width, height, radius);
+          if (shapes.size < 512) shapes.set(key, shape);
+        }
       }
-      if (object.type === 'Card' || object.type === 'Rect' || object.type === 'SuperChat' || object.type === 'Gift') {
-        lines.push(renderShape(object, segment, roundedRectPath(object.frame.width, object.frame.height, Number(object.style && object.style.cornerRadius)), degradation));
-      }
+      yield renderShape(object, segment, shape, degradation);
     }
   }
-  return {
-    ass: lines.join('\n') + '\n',
-    degradedEffects: Array.from(degradation).sort(),
-    objectCount: visible.length
-  };
+  summary.degradedEffects = Array.from(degradation).sort();
+  summary.objectCount = visible.length;
+}
+
+function compileSceneToAss(graph, options) {
+  const summary = {};
+  const ass = Array.from(sceneAssLines(graph, options, summary)).join('\n') + '\n';
+  return { ass, ...summary };
+}
+
+// Animated styles can expand a few thousand events to hundreds of MB of
+// ASS. Keep only one block of dialogue text in memory on the file path.
+async function writeSceneAssFile(filePath, graph, options) {
+  const handle = await fs.open(filePath, 'wx', 0o660);
+  const summary = {};
+  try {
+    let batch = '';
+    for (const line of sceneAssLines(graph, options, summary)) {
+      batch += line + '\n';
+      if (batch.length >= 256 * 1024) {
+        await handle.writeFile(batch, 'utf8');
+        batch = '';
+      }
+    }
+    if (batch) await handle.writeFile(batch, 'utf8');
+    return summary;
+  } finally { await handle.close(); }
 }
 
 function createAssFromScene(graph, options) {
@@ -263,6 +295,7 @@ module.exports = {
   objectSegments,
   transitionTags,
   compileSceneToAss,
+  writeSceneAssFile,
   createAssFromScene,
   createSceneAssTracks
 };

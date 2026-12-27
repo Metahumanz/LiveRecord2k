@@ -16,6 +16,10 @@ const { writeSceneFilterScript } = require('../src/server/danmaku/scene-renderer
 const { verifySceneOutputFrame } = require('../src/server/danmaku/scene-output-verifier.cjs');
 const { runFfmpegJob } = require('../src/server/shared/helpers.cjs');
 
+const pythonAvailable = process.platform === 'linux' && require('node:fs').existsSync('/usr/bin/python3');
+const packagedHelper = process.env.BR2K_JETSON_NVMM_HELPER ||
+  path.join(__dirname, '../assets/scene-renderer/jetson/br2k-scene-gpu.py');
+
 test('native NVMM progress is driven by media PTS rather than wall clock or frame count', async () => {
   const source = await fs.readFile(process.env.BR2K_JETSON_NVMM_HELPER || path.join(__dirname, '..', 'assets', 'scene-renderer', 'jetson', 'br2k-scene-gpu.py'), 'utf8');
   assert.match(source, /media_end_pts\s*=\s*int\(buffer\.pts\)/);
@@ -73,8 +77,8 @@ test('native rolling glyphs keep a 5 ms source lead both with and without a blac
 });
 
 test('native storage verification reports completed reads and rejects corruption or blocked I/O', async t => {
-  if (process.env.BR2K_JETSON_NVMM_PTS !== '1') return t.skip('在 Orin Python 运行时验证存储校验契约');
-  const result = await run('/usr/bin/python3', [path.join(__dirname, 'jetson-storage-verification.py')]);
+  if (!pythonAvailable) return t.skip('需要 Linux Python 3');
+  const result = await run('/usr/bin/python3', [path.join(__dirname, 'jetson-storage-verification.py'), packagedHelper]);
   assert.match(result.stdout, /blocked I\/O passed/);
 });
 
@@ -98,8 +102,8 @@ test('native Scene drawing follows actual PTS across a two-second source gap', a
 });
 
 test('native CUDA clock keeps requested fps for unknown caps and accepts precise rational rates', async (t) => {
-  if (process.env.BR2K_JETSON_NVMM_PTS !== '1') return t.skip('在 Orin Python 运行时验证解码器帧率契约');
-  const helper = process.env.BR2K_JETSON_NVMM_HELPER || '/usr/lib/bili-record-2k/bin/br2k-scene-gpu';
+  if (!pythonAvailable) return t.skip('需要 Linux Python 3');
+  const helper = packagedHelper;
   // Extract only the dependency-free resolver; importing the whole helper
   // would start GStreamer and load libass for this numeric contract test.
   const python = `import ast, pathlib, sys

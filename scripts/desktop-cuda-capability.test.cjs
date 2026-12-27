@@ -118,3 +118,25 @@ test('desktop CUDA conformance cache is tied to the runtime fingerprint', () => 
   assert.equal(canUseDesktopCudaSceneProduction(capability, report, { environmentFingerprint: fingerprint }).ok, true);
   assert.equal(canUseDesktopCudaSceneProduction(capability, report, { environmentFingerprint: fingerprintEnvironment({ ...environment, gpu: [{ ...environment.gpu[0], driver: '2' }] }) }).ok, false);
 });
+
+test('busy desktop visual checks are rescheduled, can yield during work, and close without another probe', async t => {
+  const { LiveRecordService } = require('../src/server/app/service.cjs');
+  const { runDesktopCudaSceneConformance } = require('../src/server/danmaku/desktop-cuda-conformance.cjs');
+  const service = new LiveRecordService();
+  service.ffmpegCapabilities.desktopCuda = { available: true, backend: 'cuda-ffmpeg' };
+  service.burnQueue.push({ id: 'waiting', roomId: 'room', recording: {} });
+  t.after(() => clearTimeout(service.desktopCudaConformanceTimer));
+  assert.equal(await service.ensureDesktopCudaConformance(), null);
+  assert.equal(service.ffmpegCapabilities.desktopCuda.conformanceStatus, 'pending');
+  assert.ok(service.desktopCudaConformanceTimer);
+  let attempts = 0;
+  const deferred = await runDesktopCudaSceneConformance({
+    shouldYield: () => attempts > 0,
+    runProcess: async () => { attempts++; }
+  });
+  assert.equal(attempts, 1);
+  assert.equal(deferred.deferred, true);
+  assert.equal(deferred.passed, false);
+  service.draining = true;
+  assert.equal(await service.ensureDesktopCudaConformance(), null);
+});

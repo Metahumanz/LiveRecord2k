@@ -45,6 +45,32 @@ class UpdateService {
   constructor(owner) {
     this.owner = owner;
   }
+
+  sourceChanged() {
+    const owner = this.owner;
+    if (owner.updateState.status === 'applying') return;
+    owner.updateSourceRevision++;
+    clearTimeout(owner.queuedUpdateTimer);
+    owner.queuedUpdateTimer = null;
+    owner.updateDownloadController?.abort();
+    owner.updateDownloadPromise = null;
+    owner.updateCheckPromise = null;
+    owner.updateState = {
+      ...owner.updateState, status: 'idle', latestVersion: '', manifest: null, packagePath: '',
+      message: '更新源已更改，请重新检查更新。', queued: false, checkedAt: 0,
+      downloadReceivedBytes: 0, downloadTotalBytes: 0, downloadProgress: null
+    };
+    owner.markSystemDirty();
+  }
+}
+
+function shareOperation(owner, field, start) {
+  if (owner[field]) return owner[field];
+  const operation = start.call(owner).finally(() => {
+    if (owner[field] === operation) owner[field] = null;
+  });
+  owner[field] = operation;
+  return operation;
 }
 
 function getPublicUpdateState() {
@@ -91,7 +117,17 @@ async function deferMsixUpdateToAppInstaller() {
   return this.getState();
 }
 
-async function checkUpdate() {
+function checkUpdate() {
+  return shareOperation(this, 'updateCheckPromise', checkUpdateNow);
+}
+
+async function checkUpdateNow() {
+  if (this.draining || this.updateDownloadPromise || this.updateApplyPromise ||
+      ['queued', 'downloading', 'applying'].includes(this.updateState.status)) {
+    return this.getState();
+  }
+  const sourceRevision = this.updateSourceRevision;
+  const obsolete = () => this.draining || sourceRevision !== this.updateSourceRevision;
   this.updateState = {
     ...this.updateState,
     status: 'checking',
@@ -108,7 +144,7 @@ async function checkUpdate() {
   let acceptingStatus = true;
   try {
     const manifest = await withTimeout(this.fetchUpdateManifest((message) => {
-      if (!acceptingStatus) {
+      if (!acceptingStatus || obsolete()) {
         return;
       }
       this.updateState = {
@@ -120,7 +156,11 @@ async function checkUpdate() {
       this.markSystemDirty();
     }), 45000, '检查更新超时：45 秒内没有收到更新源响应。');
     acceptingStatus = false;
+    if (obsolete()) return this.getState();
     const latestVersion = manifest.version || manifest.tagName || '';
+    const previous = this.updateState.manifest;
+    const samePackage = previous?.version === manifest.version && previous?.packageUrl === manifest.packageUrl &&
+      previous?.sha256 === manifest.sha256 && previous?.localBundle === manifest.localBundle;
     const hasUpdate = hasUpdatePackage(manifest) && compareVersions(latestVersion, APP_VERSION) > 0;
     const updateMessage = hasUpdate
       ? this.usesMsixAppInstallerUpdate()
@@ -134,6 +174,7 @@ async function checkUpdate() {
       status: hasUpdate ? 'available' : 'up-to-date',
       currentVersion: APP_VERSION,
       latestVersion,
+      packagePath: samePackage ? this.updateState.packagePath : '',
       message: updateMessage,
       checkedAt: Date.now(),
       downloadReceivedBytes: 0,
@@ -146,9 +187,11 @@ async function checkUpdate() {
     return this.getState();
   } catch (error) {
     acceptingStatus = false;
+    if (obsolete()) return this.getState();
     this.updateState = {
       ...this.updateState,
       status: 'error',
+      manifest: null, latestVersion: '', packagePath: '', queued: false,
       message: `检查更新失败：${error.message}`,
       checkedAt: Date.now(),
       downloadReceivedBytes: 0,
@@ -164,9 +207,17 @@ async function checkUpdate() {
 }
 
 async function queueUpdateAfterJobs() {
+  if (this.draining || this.updateState.queued || this.updateState.status === 'applying') return this.getState();
+  const sourceRevision = this.updateSourceRevision;
+  const pending = this.updateDownloadPromise || this.updateCheckPromise;
+  if (pending) {
+    await pending;
+    if (this.draining || this.updateState.status === 'error' || sourceRevision !== this.updateSourceRevision) return this.getState();
+  }
   if (!this.updateState.manifest || this.updateState.status === 'idle' || this.updateState.status === 'up-to-date') {
     await this.checkUpdate();
   }
+  if (this.draining || sourceRevision !== this.updateSourceRevision) return this.getState();
   if (!hasUpdatePackage(this.updateState.manifest) || compareVersions(this.updateState.latestVersion, APP_VERSION) <= 0) {
     return this.getState();
   }
@@ -186,16 +237,25 @@ async function queueUpdateAfterJobs() {
   };
   this.log('info', this.updateState.message);
   this.markSystemDirty();
+  this.scheduleQueuedUpdateCheck();
   return this.getState();
 }
 
-async function downloadUpdateOnly() {
-  if (this.updateState.queued || this.updateState.status === 'queued') {
+function downloadUpdateOnly() {
+  if (this.updateApplyPromise) return this.updateApplyPromise;
+  return shareOperation(this, 'updateDownloadPromise', downloadUpdateNow);
+}
+
+async function downloadUpdateNow() {
+  if (this.draining || this.updateState.queued || ['queued', 'applying'].includes(this.updateState.status)) {
     return this.getState();
   }
-  if (!this.updateState.manifest || this.updateState.status === 'idle' || this.updateState.status === 'up-to-date') {
+  const sourceRevision = this.updateSourceRevision;
+  const obsolete = () => this.draining || sourceRevision !== this.updateSourceRevision;
+  if (this.updateCheckPromise || !this.updateState.manifest || ['idle', 'up-to-date'].includes(this.updateState.status)) {
     await this.checkUpdate();
   }
+  if (obsolete()) return this.getState();
   const manifest = this.updateState.manifest;
   if (!manifest?.packageUrl || compareVersions(manifest.version, APP_VERSION) <= 0) {
     return this.getState();
@@ -206,6 +266,7 @@ async function downloadUpdateOnly() {
 
   try {
     const usablePackagePath = await this.getUsableDownloadedPackage(manifest);
+    if (obsolete()) return this.getState();
     this.updateState = {
       ...this.updateState,
       status: usablePackagePath ? 'available' : 'downloading',
@@ -223,6 +284,7 @@ async function downloadUpdateOnly() {
     this.markSystemDirty();
 
     const packagePath = usablePackagePath || (await this.downloadUpdatePackage(manifest));
+    if (obsolete()) return this.getState();
     this.updateState = {
       ...this.updateState,
       status: 'available',
@@ -234,6 +296,7 @@ async function downloadUpdateOnly() {
     this.log('success', this.updateState.message);
     this.markSystemDirty();
   } catch (error) {
+    if (obsolete()) return this.getState();
     this.updateState = {
       ...this.updateState,
       status: 'error',
@@ -265,6 +328,14 @@ async function applyUpdate() {
 }
 
 async function applyUpdateInternal() {
+  if (this.draining || this.updateState.status === 'applying') return this.getState();
+  const sourceRevision = this.updateSourceRevision;
+  const obsolete = () => this.draining || sourceRevision !== this.updateSourceRevision;
+  const pending = this.updateDownloadPromise || this.updateCheckPromise;
+  if (pending) {
+    await pending;
+    if (obsolete() || this.updateState.status === 'error') return this.getState();
+  }
   if (this.usesMsixAppInstallerUpdate()) {
     return this.deferMsixUpdateToAppInstaller();
   }
@@ -282,6 +353,7 @@ async function applyUpdateInternal() {
   if (!hasUpdatePackage(this.updateState.manifest) || compareVersions(this.updateState.latestVersion, APP_VERSION) <= 0) {
     await this.checkUpdate();
   }
+  if (obsolete()) return this.getState();
   const manifest = this.updateState.manifest;
   if (!hasUpdatePackage(manifest) || compareVersions(manifest.version, APP_VERSION) <= 0) {
     return this.getState();
@@ -289,10 +361,11 @@ async function applyUpdateInternal() {
 
   try {
     if (MAC_MANAGED && manifest.localBundle) {
-      await applyMacUpdate.call(this, manifest, '');
+      await applyMacUpdate.call(this, manifest, '', obsolete);
       return this.getState();
     }
     const usablePackagePath = await this.getUsableDownloadedPackage(manifest);
+    if (obsolete()) return this.getState();
     this.updateState = {
       ...this.updateState,
       status: 'downloading',
@@ -310,12 +383,27 @@ async function applyUpdateInternal() {
     this.markSystemDirty();
 
     const packagePath = usablePackagePath || (await this.downloadUpdatePackage(manifest));
+    if (obsolete()) return this.getState();
     if (MAC_MANAGED) {
-      await applyMacUpdate.call(this, manifest, packagePath);
+      await applyMacUpdate.call(this, manifest, packagePath, obsolete);
       return this.getState();
     }
     if (process.platform === 'linux' && this.supportsManagedLinuxUpdate()) {
-      const managedRequest = await this.requestManagedLinuxUpdate(manifest, packagePath);
+      // Recording can start while the package is downloading or being
+      // checked. Never hand an update to systemd on the strength of an old
+      // idle check, and keep the verified download for the next idle window.
+      const managedRequest = this.draining || this.hasActiveJobs()
+        ? { deferred: true } : await this.requestManagedLinuxUpdate(manifest, packagePath);
+      if (obsolete()) return this.getState();
+      if (managedRequest.deferred) {
+        this.updateState = {
+          ...this.updateState, status: 'queued', queued: true, downloadProgress: 100, packagePath,
+          message: `已下载 ${manifest.version}，等待媒体任务结束后再安装。`
+        };
+        this.markSystemDirty();
+        this.scheduleQueuedUpdateCheck();
+        return this.getState();
+      }
       this.updateState = {
         ...this.updateState,
         status: 'applying',
@@ -341,6 +429,7 @@ async function applyUpdateInternal() {
     this.log('success', this.updateState.message);
     this.markSystemDirty();
   } catch (error) {
+    if (obsolete()) return this.getState();
     this.updateState = {
       ...this.updateState,
       status: 'error',
@@ -356,9 +445,10 @@ async function applyUpdateInternal() {
   return this.getState();
 }
 
-async function applyMacUpdate(manifest, packagePath) {
+async function applyMacUpdate(manifest, packagePath, obsolete) {
   await fsp.mkdir(this.getUpdateDir(), { recursive: true, mode: 0o700 });
   const publicKey = manifest.localBundle ? null : await fsp.readFile(MAC_PUBLIC_KEY);
+  if (obsolete()) return;
   if (!manifest.localBundle) {
     this.updateState = { ...this.updateState, message: '更新包已下载，正在校验并准备本机安装。' };
     this.markSystemDirty();
@@ -368,12 +458,14 @@ async function applyMacUpdate(manifest, packagePath) {
   const temporaryPath = `${requestPath}.tmp`;
   let handedOff = false;
   try {
+    if (obsolete()) return;
     await fsp.writeFile(temporaryPath, JSON.stringify({
       staging,
       version: manifest.version,
       packagePath
     }), { flag: 'wx', mode: 0o600 });
-    if (this.draining || !this.shutdownHandler) throw new Error('后台服务正在退出。');
+    if (obsolete()) return;
+    if (!this.shutdownHandler) throw new Error('后台服务正在退出。');
     if (this.hasActiveJobs()) {
       this.updateState = {
         ...this.updateState, status: 'queued', queued: true,
@@ -530,16 +622,23 @@ async function fetchUpdateManifest(onStatus) {
 }
 
 async function downloadUpdatePackage(manifest) {
+  const controller = new AbortController();
+  this.updateDownloadController = controller;
+  try {
+    return await fetchPackage.call(this, manifest, controller.signal);
+  } finally {
+    if (this.updateDownloadController === controller) this.updateDownloadController = null;
+  }
+}
+
+async function fetchPackage(manifest, signal) {
   const updateDir = this.getUpdateDir();
   await fsp.mkdir(updateDir, { recursive: true });
+  signal.throwIfAborted();
   const packagePath = path.join(updateDir, updatePackageFileName(manifest));
-  this.updateState = {
-    ...this.updateState,
-    packagePath
-  };
-  this.markSystemDirty();
   let lastEmitAt = 0;
   await downloadFile(manifest.packageUrl, packagePath, (progress) => {
+    if (signal.aborted) return;
     if (progress.retrying) {
       this.updateState = {
         ...this.updateState,
@@ -557,6 +656,15 @@ async function downloadUpdatePackage(manifest) {
     const totalBytes = Number(progress.totalBytes || 0);
     const percent = totalBytes > 0 ? clamp(Math.round((receivedBytes / totalBytes) * 100), 0, 100) : null;
     const now = Date.now();
+    if (progress.done) {
+      this.updateState = {
+        ...this.updateState, downloadReceivedBytes: receivedBytes, downloadTotalBytes: totalBytes,
+        message: manifest.sha256 ? `${updatePackageLabel(manifest)}下载完成，正在校验...` : `${updatePackageLabel(manifest)}下载完成。`,
+        downloadProgress: 100
+      };
+      this.markSystemDirty();
+      return;
+    }
     this.updateState = {
       ...this.updateState,
       status: 'downloading',
@@ -568,24 +676,11 @@ async function downloadUpdatePackage(manifest) {
       downloadTotalBytes: totalBytes,
       downloadProgress: percent
     };
-    if (progress.done || now - lastEmitAt > 300) {
+    if (now - lastEmitAt > 300) {
       lastEmitAt = now;
       this.markSystemDirty();
     }
-  }, { officialSource: manifest.officialSource === true });
-  this.updateState = {
-    ...this.updateState,
-    message: manifest.sha256 ? `${updatePackageLabel(manifest)}下载完成，正在校验...` : `${updatePackageLabel(manifest)}下载完成。`,
-    downloadProgress: 100
-  };
-  this.markSystemDirty();
-  if (manifest.sha256) {
-    const actual = await fileSha256(packagePath);
-    if (actual.toLowerCase() !== String(manifest.sha256).toLowerCase()) {
-      await fsp.rm(packagePath, { force: true });
-      throw new Error('更新包 SHA256 校验失败，已放弃更新。');
-    }
-  }
+  }, { officialSource: manifest.officialSource === true, sha256: manifest.sha256, signal });
   return packagePath;
 }
 
@@ -751,12 +846,15 @@ async function cleanupUpdateDownloads(packagePath, attempt = 1) {
 }
 
 function scheduleQueuedUpdateCheck(delayMs = 1500) {
-  if (!this.updateState.queued) {
+  if (this.draining || !this.updateState.queued || !this.updateState.manifest) {
     return;
   }
   clearTimeout(this.queuedUpdateTimer);
   this.queuedUpdateTimer = setTimeout(() => {
-    if (!this.updateState.queued || this.hasActiveJobs()) {
+    this.queuedUpdateTimer = null;
+    if (this.draining || !this.updateState.queued) return;
+    if (this.hasActiveJobs()) {
+      this.scheduleQueuedUpdateCheck(5000);
       return;
     }
     this.applyUpdate().catch((error) => {
@@ -800,6 +898,7 @@ async function requestManagedLinuxUpdate(manifest, packagePath) {
 }
 
 async function requestManagedLinuxUpdateInternal(manifest, packagePath) {
+  const sourceRevision = this.updateSourceRevision;
   if (!this.supportsManagedLinuxUpdate(manifest)) {
     throw new Error('Linux root 自动安装只接受官方 Ed25519 签名更新清单；自定义或未签名更新源只能手动安装。');
   }
@@ -834,7 +933,9 @@ async function requestManagedLinuxUpdateInternal(manifest, packagePath) {
       }，不会覆盖。`
     );
   }
-  const published = await publishJsonWithoutOverwrite(requestPath, request, 0o600);
+  const published = await publishJsonWithoutOverwrite(requestPath, request, 0o600,
+    () => !this.draining && sourceRevision === this.updateSourceRevision && !this.hasActiveJobs());
+  if (published === null) return { deferred: true };
   if (!published) {
     const winner = await findManagedUpdateRequest(updateDir);
     if (winner && isSameManagedUpdateRequest(winner, request)) {
@@ -848,13 +949,14 @@ async function requestManagedLinuxUpdateInternal(manifest, packagePath) {
 function scheduleAutomaticUpdateCheck(delayMs = AUTO_UPDATE_INTERVAL_MS) {
   clearTimeout(this.autoUpdateTimer);
   this.autoUpdateTimer = null;
-  if (!this.settings.autoUpdateEnabled || (process.platform !== 'linux' && !MAC_MANAGED) || delayMs <= 0) {
+  if (this.draining || !this.settings.autoUpdateEnabled || (process.platform !== 'linux' && !MAC_MANAGED) || delayMs <= 0) {
     return;
   }
   this.autoUpdateTimer = setTimeout(async () => {
     try {
       await this.checkUpdate();
-      if (hasUpdatePackage(this.updateState.manifest) && compareVersions(this.updateState.latestVersion, APP_VERSION) > 0) {
+      if (!this.draining && this.settings.autoUpdateEnabled && this.updateState.status === 'available' &&
+          hasUpdatePackage(this.updateState.manifest) && compareVersions(this.updateState.latestVersion, APP_VERSION) > 0) {
         await this.queueUpdateAfterJobs();
       }
     } catch (error) {
@@ -921,7 +1023,7 @@ function isSameManagedUpdateRequest(existing, request) {
   );
 }
 
-async function publishJsonWithoutOverwrite(targetPath, value, mode = 0o600) {
+async function publishJsonWithoutOverwrite(targetPath, value, mode = 0o600, canPublish = () => true) {
   const temporaryPath = `${targetPath}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
   let handle = null;
@@ -932,6 +1034,7 @@ async function publishJsonWithoutOverwrite(targetPath, value, mode = 0o600) {
     await handle.sync();
     await handle.close();
     handle = null;
+    if (!canPublish()) return null;
     try {
       await fsp.link(temporaryPath, targetPath);
       return true;

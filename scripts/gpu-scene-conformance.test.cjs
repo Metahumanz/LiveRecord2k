@@ -100,3 +100,11 @@ test('服务仅加载已落盘的 CUDA 视觉通过报告', async () => {
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test('missing or nonphysical visual measurements cannot count as zero pixel error', () => {
+  for (const value of [null, '', -1, false, undefined]) {
+    const report = passingReport();
+    report.cases[0].metrics.meanAbsRgb = value;
+    assert.equal(validateCudaSceneConformance(report).ok, false);
+  }
+});

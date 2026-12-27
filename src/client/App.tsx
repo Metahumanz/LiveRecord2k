@@ -76,6 +76,7 @@ export default function App() {
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [previewRoomId, setPreviewRoomId] = useState<string | null>(null);
   const [initialLoadError, setInitialLoadError] = useState('');
+  const [disconnected, setDisconnected] = useState(false);
   const [settingsSaveStatus, setSettingsSaveStatus] = useState<SettingsSaveStatus>('idle');
   const [settingsSaveError, setSettingsSaveError] = useState('');
   const [settingsDirtyFields, setSettingsDirtyFields] = useState<Set<keyof AppSettings>>(() => new Set());
@@ -86,12 +87,13 @@ export default function App() {
   const settingsAutoSaveTimerRef = useRef<number | null>(null);
   const settingsAutoRetryTimerRef = useRef<number | null>(null);
   const settingsHaveSavedRef = useRef(false);
-  const exportDraftInitializedRef = useRef(false);
+  const exportSourcesRef = useRef<Pick<AppState, 'recordings' | 'settings'> | null>(null);
 
   function syncExportDraftFromServer(nextState: AppState) {
-    const initialize = !exportDraftInitializedRef.current;
-    exportDraftInitializedRef.current = true;
-    setExportDraft((current) => hydrateExportDraft(current, nextState, { initialize }));
+    const previous = exportSourcesRef.current;
+    if (previous?.recordings === nextState.recordings && previous.settings === nextState.settings) return;
+    exportSourcesRef.current = { recordings: nextState.recordings, settings: nextState.settings };
+    setExportDraft((current) => hydrateExportDraft(current, nextState, { initialize: !previous, previous }));
   }
 
   function replaceDirtySettingsFields(nextFields: Set<keyof AppSettings>) {
@@ -221,11 +223,12 @@ export default function App() {
     });
     void load();
     const unsubscribe = recorder.onStateChanged((nextState) => {
+      setDisconnected(false);
       setInitialLoadError('');
       setState(nextState);
       syncSettingsDraftFromServer(nextState.settings);
       syncExportDraftFromServer(nextState);
-    });
+    }, () => setDisconnected(true));
     return () => {
       cancelled = true;
       unsubscribe();
@@ -273,6 +276,7 @@ export default function App() {
     }
     setState(result);
     syncSettingsDraftFromServer(result.settings);
+    syncExportDraftFromServer(result);
     if (result.operationNotice) {
       showToast(result.operationNotice);
     }
@@ -323,6 +327,7 @@ export default function App() {
         syncDirtySettingsFieldsFromCoordinator();
         setState(result);
         syncSettingsDraftFromServer(result.settings);
+        syncExportDraftFromServer(result);
         if (!coordinator.hasFailures()) {
           setSettingsSaveError('');
         }
@@ -478,6 +483,7 @@ export default function App() {
       ...current,
       cleanPath: recording.cleanPath,
       mode: state?.settings.defaultExportMode || 'clean',
+      preciseCut: false,
       danmakuPath: recording.danmakuPath || '',
       cssPath: recording.cssPath || '',
       startTime: '00:00:00',
@@ -524,6 +530,7 @@ export default function App() {
     try {
       const result = await recorder.exportClip({
         mode: exportDraft.mode,
+        preciseCut: exportDraft.mode === 'clean' && exportDraft.preciseCut === true,
         cleanPath: exportDraft.cleanPath,
         danmakuPath: exportDraft.danmakuPath,
         cssPath: exportDraft.cssPath,
@@ -623,7 +630,13 @@ export default function App() {
         </section>
       </aside>
 
-      <section className="workspace-panel">
+      <section className={disconnected ? 'workspace-panel disconnected' : 'workspace-panel'}>
+        {disconnected && (
+          <div className="connection-notice" role="status">
+            <CircleAlert size={18} />
+            <span>与后台的连接已中断，当前显示上次状态。正在自动重连…</span>
+          </div>
+        )}
         <Suspense
           fallback={
             <div className="empty-state" role="status">
@@ -661,7 +674,7 @@ export default function App() {
             <ExportPage
               state={state}
               draft={exportDraft}
-              result={exportResult}
+              result={exportResult?.cleanPath === exportDraft.cleanPath ? exportResult : null}
               busy={busy}
               setDraft={setExportDraft}
               selectRecording={selectExportRecording}

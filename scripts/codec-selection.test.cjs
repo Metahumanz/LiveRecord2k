@@ -7,6 +7,26 @@ const {
   createPreviewHlsArgs
 } = require('../src/server/recording/ffmpeg.cjs');
 const { LiveRecordService } = require('../src/server/app/service.cjs');
+const { preferSceneGraphCapableFfmpeg } = require('../src/server/shared/helpers.cjs');
+
+test('a missing ARM library or HTTPS protocol never displaces a working system recorder', async () => {
+  for (const issue of ['loader', 'protocol', 'none']) {
+    const selection = await preferSceneGraphCapableFfmpeg('system', {
+      bundledPath: 'bundled',
+      probe: async (executable, args) => {
+        const system = executable === 'system';
+        if (!system && issue === 'loader') return { ok: false, error: 'GLIBC_2.38 not found' };
+        if (args.includes('-protocols')) return { ok: true,
+          output: 'Input:\n  http\n' + (system || issue !== 'protocol' ? '  https\n' : '') + 'Output:\n  https' };
+        if (args.includes('-filters')) return { ok: true, output: ' ... ass V->V Draw ASS' };
+        return { ok: !system };
+      }
+    });
+    assert.equal(selection.path, issue === 'none' ? 'bundled' : 'system');
+    if (issue === 'loader') assert.match(selection.fallbackReason, /GLIBC_2\.38/);
+    if (issue === 'protocol') assert.match(selection.fallbackReason, /HTTPS/);
+  }
+});
 
 test('video encoder arguments are an explicit whitelist rather than a generic CRF fallback', () => {
   const software = [];
@@ -38,6 +58,10 @@ test('probed VideoToolbox codecs are offered for burn, preview, and compatible m
   assert.equal(service.chooseBurnCodec(''), 'hevc_videotoolbox');
   assert.equal(service.chooseBurnCodec('libx264'), 'libx264');
   assert.equal(service.getPreviewCodec(), 'h264_videotoolbox');
+  assert.equal(service.getCleanClipCodec({ codec: 'h264' }), 'h264_videotoolbox');
+  assert.equal(service.getCleanClipCodec({ codec: 'hevc', pixelFormat: 'yuv420p' }), 'hevc_videotoolbox');
+  assert.equal(service.getCleanClipCodec({ codec: 'hevc', bitDepth: 10 }), 'libx265');
+  assert.equal(service.getCleanClipCodec({ codec: 'h264', pixelFormat: 'yuv444p' }), 'libx264');
   assert.equal(service.getMergeEncoderPlan({ codec: 'hevc', pixelFormat: 'yuv420p' }).preferred, 'hevc_videotoolbox');
   assert.equal(service.getMergeEncoderPlan({ codec: 'hevc', bitDepth: 10 }).preferred, 'libx265');
   assert.equal(service.getHardwareDecoder({ codec: 'hevc', bitDepth: 10 }).value, 'videotoolbox');

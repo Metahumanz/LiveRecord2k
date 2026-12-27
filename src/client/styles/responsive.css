@@ -60,48 +60,86 @@
     min-height: auto;
   }
 
-  .nav-panel {
+  .nav-panel,
+  .nav-collapsed .nav-panel {
     position: static;
     height: auto;
     overflow: visible;
+    gap: 12px;
+    padding: 16px 24px;
+    align-items: stretch;
     border-right: 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   }
 
-  .nav-collapsed .nav-panel {
-    align-items: stretch;
-    padding: 24px;
+  .brand,
+  .nav-collapsed .brand {
+    min-height: 38px;
+    gap: 10px;
+    justify-content: flex-start;
   }
 
-  .nav-collapsed .brand {
-    justify-content: flex-start;
+  .brand-logo,
+  .nav-collapsed .brand-logo {
+    width: 38px;
+    height: 38px;
   }
 
   .nav-collapsed .brand > div,
   .nav-collapsed .nav-button span,
-  .nav-collapsed .nav-section .section-title span,
   .nav-collapsed .metric span {
     width: auto;
     opacity: 1;
     overflow: visible;
   }
 
-  .nav-collapsed .nav-toggle {
-    position: static;
-    width: 44px;
-    height: 44px;
-    min-height: 44px;
-    flex-basis: 44px;
+  .nav-toggle,
+  .nav-section.compact > .section-title {
+    display: none;
   }
 
+  .page-nav {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .nav-button,
   .nav-collapsed .nav-button {
-    justify-content: flex-start;
-    gap: 12px;
-    padding: 0 14px;
+    justify-content: center;
+    min-height: 42px;
+    gap: 6px;
+    font-size: 15px;
+    padding: 0 4px;
   }
 
+  .nav-section.compact,
+  .nav-collapsed .nav-section.compact {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .side-metrics,
   .nav-collapsed .side-metrics {
-    grid-template-columns: 1fr 1fr;
+    margin: 0;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .metric,
+  .nav-collapsed .metric {
+    display: flex;
+    min-height: 34px;
+    justify-content: center;
+    align-items: center;
+    padding: 4px;
+    font-size: 14px;
+  }
+
+  .metric strong,
+  .nav-collapsed .metric strong {
+    font-size: 16px;
   }
 
   .page-add-room {
@@ -151,12 +189,25 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .nav-panel {
-    padding: 18px;
+  .nav-panel,
+  .nav-collapsed .nav-panel {
+    padding: 14px 16px;
   }
 
-  .nav-collapsed .nav-panel {
-    padding: 18px;
+  .page-nav {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .metric svg {
+    display: none;
+  }
+
+  .workspace-header {
+    gap: 12px;
+  }
+
+  .workspace-header h2 {
+    font-size: 28px;
   }
 
   .workspace-panel {
@@ -185,5 +236,33 @@
 
   .compact-field {
     max-width: none;
+  }
+}
+
+@media (max-width: 440px) {
+  .nav-button,
+  .nav-collapsed .nav-button {
+    font-size: 14px;
+    gap: 4px;
+  }
+
+  .nav-button svg {
+    width: 16px;
+  }
+
+  .inspector-card {
+    padding: 14px;
+  }
+
+  .split-buttons,
+  .rooms-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .add-room input,
+  .path-row input,
+  .field,
+  .field select {
+    min-width: 0;
   }
 }

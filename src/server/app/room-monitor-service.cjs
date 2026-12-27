@@ -22,8 +22,12 @@ class RoomMonitorService {
     this.DanmakuClient = dependencies.DanmakuClient;
     this.monitorTimers = new Map();
     this.livePushMonitors = new Map();
-    this.roomTickLocks = new Set();
+    this.roomTickLocks = new Map();
     this.lastRoomStateSyncAt = new Map();
+  }
+
+  isMonitoring(room) {
+    return Boolean(room?.monitoring && !this.owner.draining && this.owner.rooms.get(room.id) === room);
   }
 
   publishRoomState(room, options = {}) {
@@ -44,13 +48,17 @@ class RoomMonitorService {
     const room = this.owner.getRoom(roomId);
     room.monitoring = Boolean(enabled);
     if (room.monitoring) {
-      this.owner.startMonitorTimer(room.id);
+      // tickRoom below is the immediate check. Do not poll twice in the
+      // first 750 ms when the status endpoint responds quickly.
+      const delay = getMonitorPollDelayMs(room, this.owner.settings, this.owner.isLivePushConnected(room.id));
+      this.owner.startMonitorTimer(room.id, { initialDelayMs: this.owner.applyMonitorPollJitter(delay) });
       this.owner.startLivePushMonitor(room.id).catch((error) => {
         this.owner.log('warn', `${this.roomLabel(room)} 开播推送监听启动失败：${error.message}`);
       });
       this.owner.log('info', `${this.roomLabel(room)} 已开始监听。`);
       this.owner.tickRoom(room.id);
     } else {
+      this.owner.cancelPendingAutoStart?.(room);
       this.owner.stopMonitorTimer(room.id);
       this.owner.stopLivePushMonitor(room.id);
       this.owner.log('info', `${this.roomLabel(room)} 已停止监听。`);
@@ -102,17 +110,23 @@ class RoomMonitorService {
   async tickRoom(roomId) {
     const roomKey = String(roomId);
     const room = this.owner.rooms.get(roomKey);
-    if (!room || !room.monitoring || this.roomTickLocks.has(roomKey)) {
+    if (!this.isMonitoring(room) || this.roomTickLocks.has(roomKey)) {
       return;
     }
-    this.roomTickLocks.add(roomKey);
+    // A push, stop/restart or deletion can supersede an in-flight HTTP poll.
+    // An old finally block must never unlock the replacement room's poll.
+    const tick = Symbol();
+    this.roomTickLocks.set(roomKey, tick);
+    const isCurrent = () => this.roomTickLocks.get(roomKey) === tick && this.isMonitoring(room);
     try {
       const previousLiveStatus = room.liveStatus;
       const previousRealRoomId = room.realRoomId;
       const status = await this.owner.fetchRoomLiveStatus(room.id);
+      if (!isCurrent()) return;
       const liveDetectedAt = Date.now();
       room.realRoomId = status.realRoomId || room.realRoomId;
       await this.owner.applyDetectedLiveStatus(room, status.liveStatus, '轮询');
+      if (!isCurrent()) return;
       if (room.realRoomId !== previousRealRoomId) {
         this.publishRoomState(room, { force: true });
       }
@@ -123,13 +137,14 @@ class RoomMonitorService {
         });
       }
     } catch (error) {
+      if (!isCurrent()) return;
       const previousError = room.lastError;
       room.lastCheckedAt = Date.now();
       room.lastError = error.message || String(error);
       this.owner.log('error', `${this.roomLabel(room)} 监听异常：${error.message}`);
       this.publishRoomState(room, { force: previousError !== room.lastError });
     } finally {
-      this.roomTickLocks.delete(roomKey);
+      if (this.roomTickLocks.get(roomKey) === tick) this.roomTickLocks.delete(roomKey);
     }
   }
 
@@ -150,7 +165,10 @@ class RoomMonitorService {
     const previousLiveStatus = room.liveStatus;
     const previousLastError = room.lastError;
     room.liveStatus = Number(liveStatus || 0);
-    if (room.liveStatus !== 1) room.recordingManuallyStopped = false;
+    if (room.liveStatus !== 1) {
+      room.recordingManuallyStopped = false;
+      this.owner.cancelPendingAutoStart?.(room);
+    }
     room.lastCheckedAt = Date.now();
     room.lastError = undefined;
     const liveStatusChanged = previousLiveStatus !== room.liveStatus;
@@ -188,7 +206,7 @@ class RoomMonitorService {
 
   async startLivePushMonitor(roomId) {
     const room = this.owner.rooms.get(String(roomId));
-    if (!room || !room.monitoring || this.livePushMonitors.has(room.id)) {
+    if (!this.isMonitoring(room) || this.livePushMonitors.has(room.id)) {
       return;
     }
     const monitor = {
@@ -204,16 +222,21 @@ class RoomMonitorService {
   }
 
   async connectLivePushMonitor(room, monitor) {
-    if (monitor.stopped || !room.monitoring || this.livePushMonitors.get(room.id) !== monitor) {
-      return;
-    }
+    const isCurrent = () => !monitor.stopped && this.isMonitoring(room) && this.livePushMonitors.get(room.id) === monitor;
+    if (!isCurrent()) return;
     try {
       if (!room.realRoomId) {
+        const previousCheck = room.lastCheckedAt;
         const status = await this.owner.fetchRoomLiveStatus(room.id);
+        if (!isCurrent()) return;
         room.realRoomId = status.realRoomId || room.realRoomId;
-        await this.owner.applyDetectedLiveStatus(room, status.liveStatus, '推送监听初始化');
+        if (room.lastCheckedAt === previousCheck) {
+          await this.owner.applyDetectedLiveStatus(room, status.liveStatus, '推送监听初始化');
+          if (!isCurrent()) return;
+        }
       }
       const info = await this.owner.fetchDanmuInfo(room.realRoomId || room.id);
+      if (!isCurrent()) return;
       if (info.code !== 0) {
         throw this.createBiliError('开播推送服务器', info);
       }
@@ -224,6 +247,7 @@ class RoomMonitorService {
         token: info.data?.token || '',
         hosts: info.data?.host_list || [],
         onAuthReply: (reply) => {
+          if (!isCurrent() || monitor.client !== client) return;
           if (Number(reply?.code || 0) === 0) {
             monitor.authenticated = true;
             monitor.retryDelayMs = 2000;
@@ -234,27 +258,25 @@ class RoomMonitorService {
           client.close('auth failed');
         },
         onCommand: (command) => {
+          if (!isCurrent() || monitor.client !== client) return;
           this.owner.handleLivePushCommand(room, monitor, command).catch((error) => {
             this.owner.log('warn', `${this.roomLabel(room)} 处理开播推送失败：${error.message}`);
           });
         },
         onError: (error) => {
-          if (!monitor.stopped) {
+          if (isCurrent() && monitor.client === client) {
             this.owner.log('warn', `${this.roomLabel(room)} 开播推送连接错误：${error.message}`);
           }
         },
         onClose: (reason) => {
-          if (monitor.client === client) {
-            monitor.client = null;
-          }
+          if (monitor.client !== client) return;
+          monitor.client = null;
           monitor.authenticated = false;
-          if (!monitor.stopped) {
-            if (room.monitoring) {
-              const fallbackDelayMs = getMonitorPollDelayMs(room, this.owner.settings, false);
-              this.owner.startMonitorTimer(room.id, {
-                initialDelayMs: this.owner.applyMonitorPollJitter(fallbackDelayMs)
-              });
-            }
+          if (isCurrent()) {
+            const fallbackDelayMs = getMonitorPollDelayMs(room, this.owner.settings, false);
+            this.owner.startMonitorTimer(room.id, {
+              initialDelayMs: this.owner.applyMonitorPollJitter(fallbackDelayMs)
+            });
             this.owner.scheduleLivePushReconnect(room, monitor, reason);
           }
         }
@@ -262,18 +284,20 @@ class RoomMonitorService {
       monitor.client = client;
       client.connect();
     } catch (error) {
-      this.owner.scheduleLivePushReconnect(room, monitor, error.message);
+      if (isCurrent()) this.owner.scheduleLivePushReconnect(room, monitor, error.message);
     }
   }
 
   async handleLivePushCommand(room, monitor, command) {
-    if (monitor.stopped || !room.monitoring) {
+    if (monitor.stopped || !this.isMonitoring(room)) {
       return;
     }
     const commandType = String(command?.cmd || '').split(':')[0].toUpperCase();
+    if (commandType === 'LIVE' || commandType === 'PREPARING') this.roomTickLocks.delete(room.id);
     if (commandType === 'LIVE') {
       const liveDetectedAt = Date.now();
       await this.owner.applyDetectedLiveStatus(room, 1, '弹幕服务器推送');
+      if (monitor.stopped || !this.isMonitoring(room) || room.liveStatus !== 1) return;
       if (room.autoRecord && !this.owner.isRoomRecording(room)) {
         await this.owner.startRecording(room.id, true, {
           livePushReceivedAt: liveDetectedAt,
@@ -282,7 +306,8 @@ class RoomMonitorService {
         });
       }
       setImmediate(() => {
-        this.owner.refreshRoom(room.id, { silent: true }).catch(() => {});
+        if (monitor.stopped || !this.isMonitoring(room) || room.liveStatus !== 1) return;
+        this.owner.refreshRoom(room.id, { silent: true, metadataOnly: true }).catch(() => {});
       });
       return;
     }
@@ -318,6 +343,8 @@ class RoomMonitorService {
 
   stopLivePushMonitor(roomId) {
     const roomKey = String(roomId);
+    this.roomTickLocks.delete(roomKey);
+    this.lastRoomStateSyncAt.delete(roomKey);
     const monitor = this.livePushMonitors.get(roomKey);
     if (!monitor) {
       return;
@@ -333,6 +360,7 @@ class RoomMonitorService {
       clearTimeout(timer);
     }
     this.monitorTimers.clear();
+    this.roomTickLocks.clear();
     for (const roomId of Array.from(this.livePushMonitors.keys())) {
       this.owner.stopLivePushMonitor(roomId);
     }

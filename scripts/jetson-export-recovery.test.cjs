@@ -115,10 +115,14 @@ test('a later native failure retains verified local chunks and a fresh service r
   await assert.rejects(fs.stat(recovery.manifestPath), { code: 'ENOENT' });
 });
 
-test('captured native helper stops after stdout progress stalls', async () => {
+test('captured native helper stops after stdout progress stalls', { timeout: 15000 }, async t => {
+  // Use a real process and control only the watchdog clock. Windows worker
+  // startup under concurrent tests can itself take longer than 500 ms.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const result = await helpers.runCapturedProcess(process.execPath, [
     '-e', 'process.stdout.write("progress\\n"); setInterval(() => {}, 1000)'
-  ], { timeoutMs: 5000, idleTimeoutMs: 500 });
+  ], { timeoutMs: 5000, idleTimeoutMs: 500,
+    onStdout: () => t.mock.timers.tick(501) });
   assert.equal(result.idleTimedOut, true);
   assert.equal(result.timedOut, false);
   assert.match(result.stdout, /progress/);

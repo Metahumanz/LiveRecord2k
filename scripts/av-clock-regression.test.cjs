@@ -28,14 +28,32 @@ async function durationOf(ffprobe, filePath) {
 
 async function packetAt(ffprobe, filePath, selector, time) {
   const start = Math.max(0, Number(time) - 0.05);
+  // ffprobe seeks back to a keyframe. A relative +0.40 interval ends
+  // there too, sometimes seconds before the requested checkpoint.
+  const end = Number(time) + 0.4;
   const output = await run(ffprobe, [
-    '-v', 'error', '-read_intervals', `${start}%+0.40`, '-select_streams', selector,
+    '-v', 'error', '-read_intervals', `${start}%${end}`, '-select_streams', selector,
     '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', filePath
   ]);
-  const values = String(output).split(/\r?\n/).map(Number).filter(Number.isFinite);
-  const future = values.find((value) => value >= Number(time) - 0.01);
-  return future ?? values.at(-1) ?? null;
+  return firstPresentedPacket(output, time);
 }
+
+function firstPresentedPacket(output, time) {
+  let first = Infinity;
+  for (const line of String(output).split(/\r?\n/)) {
+    const raw = line.split(',', 1)[0].trim();
+    if (!raw) continue;
+    const value = Number(raw);
+    if (Number.isFinite(value) && value >= time - 0.01 && value <= time + 0.4) first = Math.min(first, value);
+  }
+  return Number.isFinite(first) ? first : null;
+}
+
+test('empty and earlier ffprobe samples cannot impersonate a zero-offset A/V checkpoint', () => {
+  assert.equal(firstPresentedPacket('304.120\n304.383\n\n', 304.5), null);
+  assert.equal(firstPresentedPacket('N/A\n', 0), null);
+  assert.equal(firstPresentedPacket('0.1,extra\n0.066666\r\n0.033333\n', 0), 0.033333);
+});
 
 async function avDeltaAt(ffprobe, filePath, time) {
   const [video, audio] = await Promise.all([
@@ -53,7 +71,9 @@ test('real clean/output files keep one A/V source clock at long-range checkpoint
     return t.skip('设置 BR2K_AV_CLOCK_SOURCE 与 BR2K_AV_CLOCK_STYLE_OUTPUTS 后在 Orin 执行');
   }
   const sourceDuration = await durationOf(ffprobe, source);
-  const points = [...new Set([0, 60, 600, 1800, Math.max(0, sourceDuration - 0.5)].filter((point) => point <= sourceDuration))];
+  const points = [...new Set([0, 60, 600, 1800, sourceDuration / 4, sourceDuration / 2, sourceDuration * 0.75,
+    Math.max(0, sourceDuration - 0.5)].filter(point => point < sourceDuration))];
+  assert.ok(points.length && Object.keys(outputs).length, '需要有效的源时长和至少一份成片');
   const sourceDeltas = new Map();
   for (const point of points) sourceDeltas.set(point, await avDeltaAt(ffprobe, source, point));
   for (const [style, output] of Object.entries(outputs)) {
@@ -63,6 +83,7 @@ test('real clean/output files keep one A/V source clock at long-range checkpoint
       const actual = await avDeltaAt(ffprobe, output, point);
       const expected = sourceDeltas.get(point);
       assert.ok(Number.isFinite(actual) && Number.isFinite(expected), `${style}@${point}s: missing A/V packet PTS`);
+      t.diagnostic(`${style} @ ${point.toFixed(3)} s, source ${expected.toFixed(4)} s, output ${actual.toFixed(4)} s`);
       assert.ok(Math.abs(actual - expected) <= 0.12, `${style}@${point}s: A/V delta drift ${actual - expected}s`);
     }
   }

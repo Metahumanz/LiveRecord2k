@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
+const { copyRuntimeAssets } = require('./package-assets.cjs');
 
 const root = process.cwd();
 const releaseRoot = path.join(root, 'release');
@@ -35,7 +36,7 @@ async function main() {
   await fsp.mkdir(buildDir, { recursive: true });
   await bundleServer();
   await fsp.cp(path.join(root, 'dist'), path.join(releaseDir, 'dist'), { recursive: true });
-  await fsp.cp(path.join(root, 'assets'), path.join(releaseDir, 'assets'), { recursive: true });
+  await copyRuntimeAssets(root, releaseDir);
   await writeVersionFile();
 
   await buildServiceExe();
@@ -167,7 +168,7 @@ async function copyFfmpegBinary() {
 
 function zipRelease() {
   const command = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
-  const result = spawnSync(
+  let result = spawnSync(
     command,
     [
       '-NoProfile',
@@ -178,8 +179,16 @@ function zipRelease() {
     ],
     { stdio: 'inherit' }
   );
+  if (process.platform !== 'win32' && result.error?.code === 'ENOENT') {
+    // Linux CI and WSL do not always have PowerShell. Pass top-level names
+    // separately so the archive has the same root layout and no shell glob.
+    result = spawnSync('python3', ['-m', 'zipfile', '-c', zipPath, ...fs.readdirSync(releaseDir)], {
+      cwd: releaseDir, stdio: 'inherit'
+    });
+  }
+  if (result.error) throw new Error(`Zip package failed: ${result.error.message}`);
   if (result.status !== 0) {
-    throw new Error('Zip package failed');
+    throw new Error(`Zip package failed (exit ${result.status})`);
   }
 }
 
@@ -201,6 +210,7 @@ async function buildInstaller() {
   const packageJson = await readPackageJson();
   const version = String(packageJson.version || '0.0.0');
   runCommand(makensis, [
+    '/INPUTCHARSET', 'UTF8',
     `/DAPP_VERSION=${version}`,
     `/DAPP_VERSION_QUAD=${toVersionQuad(version)}`,
     `/DRELEASE_DIR=${releaseDir}`,

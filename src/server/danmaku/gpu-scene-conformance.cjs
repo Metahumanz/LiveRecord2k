@@ -22,6 +22,7 @@ const CUDA_SCENE_MAX_CHANGED_RATIO = 0.02;
 const DESKTOP_CUDA_REPORT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 function number(value, fallback = NaN) {
+  if (value == null || typeof value === 'boolean' || String(value).trim() === '') return fallback;
   const result = Number(value);
   return Number.isFinite(result) ? result : fallback;
 }
@@ -80,7 +81,8 @@ function validateCudaSceneConformance(report, presets = CUDA_SCENE_CONFORMANCE_P
       }
       const meanAbsRgb = number(entry.metrics?.meanAbsRgb, Infinity);
       const changedRatio = number(entry.metrics?.changedRatio, Infinity);
-      if (meanAbsRgb > CUDA_SCENE_MAX_MEAN_ABS_RGB || changedRatio > CUDA_SCENE_MAX_CHANGED_RATIO) {
+      if (meanAbsRgb < 0 || changedRatio < 0 ||
+          meanAbsRgb > CUDA_SCENE_MAX_MEAN_ABS_RGB || changedRatio > CUDA_SCENE_MAX_CHANGED_RATIO) {
         return { ok: false, reason: `${preset} / ${leadingVideoPaddingSec}s 前导像素差异超限。` };
       }
     }

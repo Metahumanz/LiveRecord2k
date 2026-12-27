@@ -146,7 +146,9 @@ export function JobProgress({ progress }: { progress: FfmpegJobProgress }) {
     ? progress.phasePercent
     : progress.percent;
   const hasPercent = typeof phasePercentValue === 'number' && Number.isFinite(phasePercentValue);
-  const indeterminate = progress.status === 'queued' || progress.status === 'retrying' || !hasPercent || (phase === 'verify' && progress.status === 'running' && !stageProgress?.total);
+  const running = progress.status === 'running';
+  const indeterminate = progress.status === 'queued' || progress.status === 'retrying' ||
+    (running && (!hasPercent || (phase === 'verify' && !stageProgress?.total)));
   const percent = hasPercent ? clampNumber(phasePercentValue || 0, 0, 100) : 0;
   const phaseCurrentTime = Number(progress.phaseCurrentTimeSec ?? progress.currentTimeSec ?? 0);
   const phaseDuration = Number(legacyMergeRender ? progress.durationSec : progress.phaseDurationSec ?? progress.durationSec ?? 0);
@@ -158,7 +160,7 @@ export function JobProgress({ progress }: { progress: FfmpegJobProgress }) {
     Number.isFinite(etaSeconds);
   const isEstimating =
     (progress.status === 'running' || progress.status === 'retrying') && progress.etaState === 'estimating';
-  const codecLabel = progress.codec
+  const codecLabel = progress.codec === 'copy' ? '视频直接封装' : progress.codec
     ? `${progress.codecKind === 'hardware' ? '硬件' : '软件'}编码 ${progress.codec}`
     : '';
   const pipeline = progress.activePipeline;
@@ -196,7 +198,7 @@ export function JobProgress({ progress }: { progress: FfmpegJobProgress }) {
           : runningPhaseLabel;
   const primaryMessage = legacyMergeRender ? progress.stageLabel || progress.message
     : progress.message || (progress.outputPath ? filename(progress.outputPath) : '等待进度');
-  const phaseTimingLabel = stageProgress
+  const phaseTimingLabel = !running ? '' : stageProgress
     ? stageProgress.unit === 'bytes'
       ? `已读取 ${(stageProgress.completed / 1048576).toFixed(2)} / ${(stageProgress.total / 1048576).toFixed(2)} MB${stageProgress.eventCount != null ? ` · ${stageProgress.eventCount} 条弹幕` : ''}`
       : stageProgress.unit === 'files'
@@ -206,6 +208,7 @@ export function JobProgress({ progress }: { progress: FfmpegJobProgress }) {
     ? phase === 'render' || phase === 'mux'
       ? `${progress.batchCount ? '本组已处理' : '整体已处理'} ${formatCompactDuration(phaseCurrentTime)} / ${formatCompactDuration(phaseDuration)}`
       : phase === 'verify' ? progress.stageLabel || '检查合并结果与音画时间轴' : '检查分段媒体信息与可用空间'
+    : phase === 'prepare' && progress.kind !== 'burn' && !pipeline ? ''
     : phase === 'prepare'
     ? phaseDuration > 0
       ? `正在预渲染纹理 ${Math.max(0, Math.floor(phaseCurrentTime))}/${Math.max(0, Math.floor(phaseDuration))}`
@@ -248,7 +251,8 @@ export function JobProgress({ progress }: { progress: FfmpegJobProgress }) {
       }`
     : '';
   const backendDetails = [
-    pipeline ? (sceneRendererLabel || progress.avatarCompositeBackend || '') : isMerge ? '' : '实际管线启动中',
+    pipeline ? (sceneRendererLabel || progress.avatarCompositeBackend || '')
+      : !isMerge && running && phase === 'render' ? codecLabel || progress.encoderBackend : '',
     avatarDiagnosticsLabel,
     progress.fallbackReason ? `回退：${progress.fallbackReason}` : '',
     decoderLabel,

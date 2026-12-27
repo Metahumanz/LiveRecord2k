@@ -10,6 +10,8 @@ class StatePublisher {
     this.delayMs = Math.max(0, Number(options.delayMs) || 80);
     this.clients = new Map();
     this.timer = null;
+    this.revision = 0;
+    this.heartbeatTimer = null;
     this.resetDirtyState();
   }
 
@@ -19,23 +21,47 @@ class StatePublisher {
       localConsole: Boolean(options.localConsole),
       accessAuthenticated: Boolean(options.accessAuthenticated),
       accessRequired: Boolean(options.accessRequired),
+      isAuthorized: options.isAuthorized,
       paused: false,
       needsSnapshot: false,
       drainListener: null
     };
     this.clients.set(response, client);
+    if (!this.heartbeatTimer) {
+      this.heartbeatTimer = setInterval(() => this.heartbeat(), 25_000);
+      this.heartbeatTimer.unref?.();
+    }
     this.writeState(response, client);
     response.on('close', () => this.removeClient(response, client));
   }
 
-  invalidateAccessClients(payload = {}) {
+  invalidateExpiredClients() {
+    return this.invalidateAccessClients(
+      { code: 'ACCESS_SESSION_EXPIRED', message: '远程登录已失效，请重新登录。' },
+      client => client.isAuthorized && !client.isAuthorized()
+    );
+  }
+
+  heartbeat() {
+    this.invalidateExpiredClients();
+    for (const [response, client] of this.clients) {
+      if (client.paused) continue;
+      try {
+        if (!response.write(': keep-alive\n\n')) this.pauseClient(response, client);
+      } catch {
+        this.removeClient(response, client);
+      }
+    }
+  }
+
+  invalidateAccessClients(payload = {}, matches = () => true) {
     const eventPayload = {
       code: String(payload.code || 'ACCESS_AUTH_INVALIDATED'),
       message: String(payload.message || '远程访问凭据已更新，请重新登录。')
     };
     let invalidated = 0;
     for (const [response, client] of this.clients) {
-      if (!client.accessRequired) continue;
+      if (!client.accessRequired || !matches(client)) continue;
       this.removeClient(response, client);
       try {
         response.write(this.formatEvent('auth-invalidated', eventPayload));
@@ -53,6 +79,7 @@ class StatePublisher {
   }
 
   markAllDirty() {
+    this.revision++;
     this.dirty.roomsAll = true;
     for (const type of DELTA_TYPES) {
       if (type !== 'room') this.dirty[type] = true;
@@ -66,6 +93,7 @@ class StatePublisher {
       return;
     }
     const eventName = String(type || '');
+    this.revision++;
     if (eventName === 'room') {
       const roomId = String(detail.roomId || detail.id || '');
       if (roomId) {
@@ -106,6 +134,7 @@ class StatePublisher {
 
   flush() {
     if (!this.hasDirtyState()) return;
+    this.invalidateExpiredClients();
     const batch = this.takeDirtyState();
     for (const [response, client] of this.clients) {
       if (client.paused) {
@@ -138,7 +167,7 @@ class StatePublisher {
   }
 
   formatEvent(eventName, payload) {
-    return `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    return `id: ${this.revision}\nevent: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
   }
 
   pauseClient(response, client) {
@@ -146,6 +175,10 @@ class StatePublisher {
     client.paused = true;
     const resume = () => {
       if (this.clients.get(response) !== client) return;
+      if (client.isAuthorized && !client.isAuthorized()) {
+        this.invalidateExpiredClients();
+        return;
+      }
       client.paused = false;
       client.drainListener = null;
       // write(false) has already queued the event. A large snapshot alone
@@ -181,6 +214,10 @@ class StatePublisher {
       client.drainListener = null;
     }
     this.clients.delete(response);
+    if (!this.clients.size) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
   }
 
   writeDeltaBatch(response, client, batch) {

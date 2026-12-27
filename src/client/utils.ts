@@ -22,11 +22,21 @@ export function isBilibiliLoggedIn(state: AppState) {
   return /(?:^|;\s*)SESSDATA=[^;]+/i.test(state.settings.cookie);
 }
 
-export function hydrateExportDraft(current: ExportDraft, state: AppState, options: { initialize?: boolean } = {}): ExportDraft {
-  const recordings = state.recordings.filter((recording) => recording.cleanPath);
+export function hydrateExportDraft(current: ExportDraft, state: AppState, options: {
+  initialize?: boolean;
+  previous?: Pick<AppState, 'recordings' | 'settings'> | null;
+} = {}): ExportDraft {
+  const outputDir = !current.outputDir || current.outputDir === options.previous?.settings.outputDir
+    ? state.settings.outputDir : current.outputDir;
   const currentRecording = current.cleanPath
-    ? recordings.find((recording) => recording.cleanPath === current.cleanPath)
+    ? state.recordings.find((recording) => recording.cleanPath === current.cleanPath)
     : undefined;
+  // Preserve a partially typed path or a valid older recording outside the
+  // bounded history. Only clear a selection actually removed from the list.
+  if (current.cleanPath && !currentRecording &&
+      !options.previous?.recordings.some(recording => recording.cleanPath === current.cleanPath)) {
+    return current.outputDir === outputDir ? current : { ...current, outputDir };
+  }
   if (current.cleanPath && currentRecording) {
     return {
       ...current,
@@ -39,7 +49,7 @@ export function hydrateExportDraft(current: ExportDraft, state: AppState, option
         : state.settings.sceneGraphDefaultStyle,
       styleLayout: current.styleLayout || { ...state.settings.burnDanmakuStyleLayout },
       avatarMode: current.avatarMode || state.settings.burnAvatarMode,
-      outputDir: current.outputDir || state.settings.outputDir
+      outputDir
     };
   }
   return {
@@ -56,7 +66,7 @@ export function hydrateExportDraft(current: ExportDraft, state: AppState, option
     danmakuPath: '',
     cssPath: '',
     endTime: current.cleanPath ? '' : current.endTime,
-    outputDir: current.outputDir || state.settings.outputDir
+    outputDir
   };
 }
 
@@ -321,8 +331,9 @@ export function parseTimelineInput(value: string) {
   if (/^\d+(?:\.\d+)?$/.test(text)) {
     return Number(text);
   }
+  if (!/^(?:\d+:){1,2}\d+(?:\.\d+)?$/.test(text)) return Number.NaN;
   const parts = text.split(':').map((part) => Number(part));
-  if (parts.length > 3 || parts.some((part) => !Number.isFinite(part) || part < 0)) {
+  if (parts.some((part, index) => !Number.isFinite(part) || (index > 0 && part >= 60))) {
     return Number.NaN;
   }
   while (parts.length < 3) {
@@ -332,12 +343,12 @@ export function parseTimelineInput(value: string) {
 }
 
 export function formatTimelineTime(value: number) {
-  const totalTenths = Math.max(0, Math.round((Number(value) || 0) * 10));
-  const hours = Math.floor(totalTenths / 36000);
-  const minutes = Math.floor((totalTenths % 36000) / 600);
-  const seconds = Math.floor((totalTenths % 600) / 10);
-  const tenths = totalTenths % 10;
-  const secondText = `${String(seconds).padStart(2, '0')}${tenths ? `.${tenths}` : ''}`;
+  const totalMs = Number.isFinite(value) ? Math.max(0, Math.round(value * 1000)) : 0;
+  const hours = Math.floor(totalMs / 3600000);
+  const minutes = Math.floor((totalMs % 3600000) / 60000);
+  const seconds = Math.floor((totalMs % 60000) / 1000);
+  const fraction = String(totalMs % 1000).padStart(3, '0').replace(/0+$/, '');
+  const secondText = `${String(seconds).padStart(2, '0')}${fraction ? `.${fraction}` : ''}`;
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${secondText}`;
 }
 

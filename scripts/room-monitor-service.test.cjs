@@ -348,6 +348,61 @@ test('同一房间的并发 tick 被锁住，完成后会释放锁', async () =>
   assert.equal(monitor.roomTickLocks.has(room.id), false);
 });
 
+test('a late HTTP response cannot restart a disabled, replaced or offline room', async () => {
+  for (const change of ['disable', 'replace', 'offline', 'shutdown']) {
+    const pending = Promise.withResolvers();
+    const { monitor, room, calls, rooms } = createMonitorHarness({
+      room: { autoRecord: true }, fetchRoomLiveStatus: () => pending.promise
+    });
+    const poll = monitor.tickRoom(room.id);
+    if (change === 'disable') await monitor.setMonitoring(room.id, false);
+    if (change === 'replace') rooms.set(room.id, { ...room });
+    if (change === 'offline') await monitor.handleLivePushCommand(room, { stopped: false }, { cmd: 'PREPARING' });
+    if (change === 'shutdown') monitor.stopAll();
+    pending.resolve({ realRoomId: 123, liveStatus: 1 });
+    await poll;
+    assert.equal(room.liveStatus, 0, change);
+    assert.equal(calls.startRecordings.length, 0, change);
+    assert.equal(calls.notifications.length, 0, change);
+  }
+});
+
+test('a stopped poll cannot clear a newer poll lock, or report an obsolete error', async () => {
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  let calls = 0;
+  const { monitor, room } = createMonitorHarness({
+    fetchRoomLiveStatus: () => ++calls === 1 ? first.promise : second.promise
+  });
+  const old = monitor.tickRoom(room.id);
+  await monitor.setMonitoring(room.id, false);
+  await monitor.setMonitoring(room.id, true);
+  const fresh = monitor.tickRoom(room.id);
+  first.reject(new Error('obsolete failure'));
+  await old;
+  assert.equal(room.lastError, undefined);
+  assert.equal(monitor.roomTickLocks.has(room.id), true);
+  second.resolve({ liveStatus: 1 });
+  await fresh;
+  assert.equal(room.liveStatus, 1);
+  assert.equal(monitor.roomTickLocks.size, 0);
+});
+
+test('stopping during push server discovery cannot create an orphan WebSocket', async () => {
+  const info = Promise.withResolvers();
+  let clients = 0;
+  const { monitor, room } = createMonitorHarness({
+    fetchDanmuInfo: () => info.promise,
+    DanmakuClient: class { connect() { clients++; } }
+  });
+  const start = monitor.startLivePushMonitor(room.id);
+  monitor.stopLivePushMonitor(room.id);
+  info.resolve({ code: 0, data: {} });
+  await start;
+  assert.equal(clients, 0);
+  assert.equal(monitor.livePushMonitors.size, 0);
+});
+
 test('stopAll 会释放轮询 timer、推送重连 timer 和 WebSocket', async () => {
   await withFakeTimers(async (timers) => {
     const { monitor, room } = createMonitorHarness();

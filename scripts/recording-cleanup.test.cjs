@@ -430,6 +430,33 @@ test('source deletion setting is permanently disabled to retain original recordi
   assert.equal(enabled.deleteSourceAfterBurn, false);
 });
 
+test('recovery ignores live and finalizing captures and never removes unrelated metadata targets', async (t) => {
+  const outputDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-recovery-ownership-'));
+  t.after(() => fsp.rm(outputDir, { recursive: true, force: true }));
+  const service = createService(outputDir);
+  const other = path.join(outputDir, 'other.clean.mp4');
+  await fsp.writeFile(other, 'unrelated video');
+  const folder = path.join(outputDir, 'other-folder');
+  await fsp.mkdir(folder);
+  await fsp.writeFile(path.join(folder, 'file'), 'keep');
+  for (const name of ['active', 'finishing', 'stopped']) {
+    const capturePath = path.join(outputDir, name + '.recording.mkv');
+    await fsp.writeFile(capturePath, '');
+    await fsp.writeFile(path.join(outputDir, name + '.clean.mp4.metadata.json'), JSON.stringify({
+      status: 'recording', capturePath: path.basename(capturePath), danmakuPath: path.basename(other),
+      avatarManifestPath: path.basename(folder)
+    }));
+    if (name === 'active') service.recordingSessions.set('1', { capturePath });
+    if (name === 'finishing') service.finalizingRecordings.add({ capturePath });
+  }
+  await service.recoverInterruptedRecordings();
+  assert.equal(await fileExists(path.join(outputDir, 'active.recording.mkv')), true);
+  assert.equal(await fileExists(path.join(outputDir, 'finishing.recording.mkv')), true);
+  assert.equal(await fileExists(path.join(outputDir, 'stopped.recording.mkv')), false);
+  assert.equal(await fsp.readFile(other, 'utf8'), 'unrelated video');
+  assert.equal(await fsp.readFile(path.join(folder, 'file'), 'utf8'), 'keep');
+});
+
 test('real-avatar mode preserves legacy high quality by default and normalizes all three choices', () => {
   const service = new LiveRecordService();
   assert.equal(service.settings.burnAvatarMode, 'high');
@@ -437,6 +464,33 @@ test('real-avatar mode preserves legacy high quality by default and normalizes a
   assert.equal(service.normalizeSettings({ ...service.settings, burnAvatarMode: 'limited' }).burnAvatarMode, 'limited');
   assert.equal(service.normalizeSettings({ ...service.settings, burnAvatarMode: 'high' }).burnAvatarMode, 'high');
   assert.equal(service.normalizeSettings({ ...service.settings, burnAvatarMode: 'unknown' }).burnAvatarMode, 'high');
+});
+
+test('zero-byte recovery removes only named snapshots and retains shared sibling media sidecars', async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-empty-sidecars-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const service = createService(root);
+  const cleanPath = path.join(root, 'clip.clean.mp4');
+  const capturePath = path.join(root, 'clip.recording.mkv');
+  const directory = path.join(root, 'clip.danmaku.avatars');
+  const avatar = path.join(directory, 'uid-42-0123456789abcdef01234567.png');
+  const unrelated = path.join(directory, 'user-file.txt');
+  const events = path.join(root, 'clip.danmaku.jsonl');
+  await fsp.mkdir(directory);
+  await fsp.writeFile(avatar, 'recorded');
+  await fsp.writeFile(unrelated, 'keep');
+  await fsp.writeFile(directory + '.json', JSON.stringify({ entries: [
+    { uid: 42, file: path.relative(root, avatar) }, { uid: 1, file: path.relative(root, unrelated) }
+  ] }));
+  await fsp.writeFile(capturePath, '');
+  await service.cleanupEmptyCaptureArtifacts({ cleanPath, capturePath });
+  assert.equal(await fileExists(avatar), false);
+  assert.equal(await fsp.readFile(unrelated, 'utf8'), 'keep');
+  await fsp.writeFile(capturePath, '');
+  await fsp.writeFile(path.join(root, 'clip.clean.mkv'), 'other video');
+  await fsp.writeFile(events, 'keep events');
+  await service.cleanupEmptyCaptureArtifacts({ cleanPath, capturePath });
+  assert.equal(await fsp.readFile(events, 'utf8'), 'keep events');
 });
 
 test('large avatar plans fall back from CUDA compositing without reducing the high-quality plan', () => {
@@ -573,4 +627,20 @@ test('legacy automatic source deletion hook is a no-op and preserves every origi
   } finally {
     await fsp.rm(outputDir, { recursive: true, force: true });
   }
+});
+
+test('automatic merge cleanup keeps source metadata, subtitles and previously published videos', async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-automatic-cleanup-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const service = createService(root);
+  const part = service.normalizeRecording({ cleanPath: path.join(root, 'part.clean.mp4') });
+  const merged = service.normalizeRecording({ cleanPath: path.join(root, 'session.merged.mp4') });
+  const keep = [part.cleanPath, part.cleanPath + '.metadata.json', part.danmakuPath,
+    part.sceneCachePath, part.cssPath, part.assPath, part.burnedPath, merged.cleanPath];
+  await Promise.all(keep.map(writeRecordingFile));
+  const temporary = path.join(root, 'part.clean.finalizing.mp4');
+  await writeRecordingFile(temporary);
+  await service.cleanupMergedSegmentFiles({ id: '1' }, [part], merged, { preserveSourceInputs: true });
+  for (const file of keep) assert.equal(await fileExists(file), true, file);
+  assert.equal(await fileExists(temporary), false);
 });

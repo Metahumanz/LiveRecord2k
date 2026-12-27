@@ -16,7 +16,7 @@ import {
   Square
 } from 'lucide-react';
 import { recorder } from '../recorderClient';
-import { JobProgress, PageHeader, PathLine } from '../components/common';
+import { JobProgress, PageHeader, PathLine, Toggle } from '../components/common';
 import { DanmakuStylePreview } from '../components/DanmakuStylePreview';
 import {
   getManualMergeSelection, getSameLiveMergeSuggestions, ManualMergeControls, ManualMergeProgress,
@@ -68,7 +68,21 @@ export function ExportPage({
   const canPickServerPath = state.uiCapabilities?.nativePathPicker ?? !isLinux;
   const canOpenServerPath = state.uiCapabilities?.openServerPath ?? !isLinux;
   const validRecordingCount = recordings.filter((recording) => recording.valid !== false).length;
-  const selectedRecording = recordings.find((recording) => recording.cleanPath === draft.cleanPath);
+  const pathKey = (value: string) => state.platform === 'win32' ? value.replace(/\\/g, '/').toLowerCase() : value;
+  const selectedPathKey = pathKey(draft.cleanPath);
+  const selectedRecording = recordings.find(recording => pathKey(recording.cleanPath) === selectedPathKey);
+  const sourceNameValid = /\.(?:clean|merged|danmaku|danmaku-only)\.(?:mp4|mkv)$/i.test(draft.cleanPath);
+  const changeSourcePath = (value: string) => {
+    const match = recordings.find(row => pathKey(row.cleanPath) === pathKey(value));
+    if (match) {
+      selectRecording(match);
+      return;
+    }
+    // Never carry one recording's events and cut points into another video.
+    const base = /\.(?:clean|merged)\.(?:mp4|mkv)$/i.test(value) ? value.replace(/(?:\.clean)?\.(?:mp4|mkv)$/i, '') : '';
+    setDraft({ ...draft, cleanPath: value, startTime: '00:00:00', endTime: '', preciseCut: false,
+      danmakuPath: base ? base + '.danmaku.jsonl' : '', cssPath: base ? base + '.danmaku.css' : '' });
+  };
   const [mergeSelection, setMergeSelection] = useState<string[]>([]);
   const [selectingMerge, setSelectingMerge] = useState(false);
   const [mergeSubmitted, setMergeSubmitted] = useState(false);
@@ -101,6 +115,7 @@ export function ExportPage({
   const [previewNeedsProxy, setPreviewNeedsProxy] = useState(false);
   const [previewDeclined, setPreviewDeclined] = useState(false);
   const [previewStarting, setPreviewStarting] = useState(false);
+  const [showStylePreview, setShowStylePreview] = useState(draft.mode === 'burn');
   const [sceneTracksMessage, setSceneTracksMessage] = useState('');
   const [muxRecoveries, setMuxRecoveries] = useState<SceneMuxRecovery[]>([]);
   const [muxRecoveryError, setMuxRecoveryError] = useState('');
@@ -117,6 +132,7 @@ export function ExportPage({
   const recordingDuration = Number(selectedRecording?.durationSec || 0);
   const timelineDuration = mediaDuration > 0 ? mediaDuration : recordingDuration;
   const canUseTimeline = timelineDuration > 0;
+  const frameRate = clampNumber(Number(selectedRecording?.videoInfo?.fps) || 30, 1, 240);
   const timelineStart = Number.isFinite(draftStart) ? clampNumber(draftStart, 0, canUseTimeline ? timelineDuration : 0) : 0;
   const timelineEnd = Number.isFinite(draftEnd)
     ? clampNumber(draftEnd, 0, canUseTimeline ? timelineDuration : 0)
@@ -129,12 +145,12 @@ export function ExportPage({
   );
   const selectedValid = selectedRecording?.valid !== false;
   const requiresDanmaku = draft.mode !== 'clean';
-  const exportBlockReason = !selectedRecording
-    ? '请先从录像列表中选择一个源视频。'
+  const exportBlockReason = !draft.cleanPath
+    ? '请选择录像，或填写录像库内的源视频路径。'
     : !selectedValid
-      ? selectedRecording.validReason || '这个源视频未通过完整性检查，不能加入导出队列。'
-      : !draft.cleanPath
-        ? '源视频路径为空。'
+      ? selectedRecording?.validReason || '这个源视频未通过完整性检查，不能加入导出队列。'
+      : !selectedRecording && !sourceNameValid
+        ? '请选择录像库内的 MP4 或 MKV 录播文件。'
         : requiresDanmaku && !draft.danmakuPath
           ? '这场录像没有找到弹幕数据；可以改为“纯净片段”，或先检查同名 .danmaku.jsonl 文件。'
           : !Number.isFinite(draftStart) || draftStart < 0
@@ -146,12 +162,11 @@ export function ExportPage({
     !exportBlockReason
   );
   const canPrepare = Boolean(canExport && draft.danmakuPath);
-  const mediaSource = draft.cleanPath ? mediaUrl(draft.cleanPath) : '';
-  const selectedPathKey = draft.cleanPath.toLowerCase();
+  const mediaSource = selectedRecording || sourceNameValid ? mediaUrl(draft.cleanPath) : '';
   const activeProxy =
-    state.previewProxy?.sourcePath.toLowerCase() === selectedPathKey && state.previewProxy.ready ? state.previewProxy : null;
+    state.previewProxy?.ready && pathKey(state.previewProxy.sourcePath) === selectedPathKey ? state.previewProxy : null;
   const activePreviewProgress =
-    state.previewProgress?.outputPath?.toLowerCase() === selectedPathKey &&
+    state.previewProgress?.outputPath && pathKey(state.previewProgress.outputPath) === selectedPathKey &&
     ['queued', 'running'].includes(state.previewProgress.status)
       ? state.previewProgress
       : null;
@@ -162,7 +177,13 @@ export function ExportPage({
   const playheadTime = canUseTimeline ? clampNumber(playbackTime, 0, timelineDuration) : 0;
   const playheadLeft = canUseTimeline ? clampNumber((playheadTime / timelineDuration) * 100, 0, 100) : 0;
   const exportQueue = state.exportQueue || [];
-  const exportStatus = state.exportProgress?.status;
+  const pendingResult = result?.queued && exportQueue.some(item => item.id === result.queueId);
+  const settledId = state.exportProgress && ['completed', 'error', 'cancelled'].includes(state.exportProgress.status)
+    ? state.exportProgress.id : '';
+  const [lastSettledId, setLastSettledId] = useState(settledId);
+  useEffect(() => {
+    if (settledId) setLastSettledId(settledId);
+  }, [settledId]);
   useEffect(() => {
     let active = true;
     void recorder.listExportedClips().then(items => {
@@ -171,9 +192,9 @@ export function ExportPage({
       if (active) setExportedClipsError(error instanceof Error ? error.message : '成片列表读取失败。');
     });
     return () => { active = false; };
-  }, [exportStatus, state.recordings, exportedClipsRevision]);
+  }, [lastSettledId, state.settings.outputDir, state.recordings, exportedClipsRevision]);
   const visibleExportedClips = selectedRecording
-    ? exportedClips.filter(item => item.cleanPath === selectedRecording.cleanPath)
+    ? exportedClips.filter(item => pathKey(item.cleanPath) === selectedPathKey)
     : exportedClips;
   useEffect(() => {
     let active = true;
@@ -183,9 +204,9 @@ export function ExportPage({
       if (active) setMuxRecoveryError(error instanceof Error ? error.message : '恢复任务读取失败。');
     });
     return () => { active = false; };
-  }, [exportStatus]);
+  }, [lastSettledId, state.settings.outputDir]);
   const hasExportBacklog = state.exportProgress?.status === 'running' || exportQueue.length > 0;
-  const previewVideoInfo = decodedVideoSize || selectedRecording?.videoInfo || null;
+  const previewVideoInfo = (activeProxy && selectedRecording?.videoInfo) || decodedVideoSize || selectedRecording?.videoInfo || null;
   const previewWidth = Math.round(Number(previewVideoInfo?.width || 0));
   const previewHeight = Math.round(Number(previewVideoInfo?.height || 0));
   const hasPreviewCanvas =
@@ -195,16 +216,19 @@ export function ExportPage({
     : undefined;
   const previewIsPortrait = hasPreviewCanvas && previewHeight > previewWidth;
 
-  const releasePreviewVideo = () => {
+  const releasePreviewVideo = (video: HTMLVideoElement | null) => {
     hlsRef.current?.destroy();
     hlsRef.current = null;
-    const video = videoRef.current;
     if (video) {
       video.pause();
       video.removeAttribute('src');
       video.load();
     }
   };
+
+  useEffect(() => {
+    setShowStylePreview(draft.mode === 'burn');
+  }, [draft.cleanPath, draft.mode]);
 
   useEffect(() => {
     setMediaDuration(0);
@@ -214,8 +238,17 @@ export function ExportPage({
     setPreviewNeedsProxy(false);
     setPreviewDeclined(false);
     setSceneTracksMessage('');
-    releasePreviewVideo();
   }, [draft.cleanPath]);
+
+  useEffect(() => {
+    const proxy = state.previewProxy;
+    if (!proxy || pathKey(proxy.sourcePath) !== selectedPathKey) return;
+    if (proxy.status === 'error' || proxy.status === 'cancelled') {
+      setPreviewError(proxy.message || '兼容预览未能完成，请重试。');
+      setPreviewNeedsProxy(true);
+      setPreviewDeclined(false);
+    }
+  }, [state.previewProxy?.id, state.previewProxy?.status, state.previewProxy?.message, selectedPathKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -223,8 +256,6 @@ export function ExportPage({
     if (!video || !draft.cleanPath) {
       return;
     }
-    releasePreviewVideo();
-
     if (activeProxy) {
       setPreviewError('');
       setPreviewNeedsProxy(false);
@@ -256,7 +287,7 @@ export function ExportPage({
       }
       return () => {
         cancelled = true;
-        releasePreviewVideo();
+        releasePreviewVideo(video);
       };
     }
 
@@ -264,7 +295,7 @@ export function ExportPage({
     video.load();
     return () => {
       cancelled = true;
-      releasePreviewVideo();
+      releasePreviewVideo(video);
     };
   }, [activeProxy?.id, activeProxy?.previewUrl, draft.cleanPath, mediaSource]);
 
@@ -275,13 +306,16 @@ export function ExportPage({
         : '预览加载失败，请确认文件存在且浏览器支持该视频编码。';
     try {
       const response = await fetch(mediaSource, { headers: { Range: 'bytes=0-0' } });
+      if (videoRef.current !== video) return;
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
+        if (videoRef.current !== video) return;
         setPreviewError(payload?.error || `预览接口返回 HTTP ${response.status}`);
         setPreviewNeedsProxy(false);
         return;
       }
     } catch (error) {
+      if (videoRef.current !== video) return;
       setPreviewError(error instanceof Error ? error.message : fallback);
       setPreviewNeedsProxy(false);
       return;
@@ -297,9 +331,11 @@ export function ExportPage({
     setPreviewStarting(true);
     setPreviewNeedsProxy(false);
     setPreviewDeclined(false);
+    const video = videoRef.current;
     try {
       await recorder.startExportPreview({ cleanPath: draft.cleanPath });
     } catch (error) {
+      if (videoRef.current !== video) return;
       setPreviewError(error instanceof Error ? error.message : '兼容预览启动失败。');
       setPreviewNeedsProxy(true);
     } finally {
@@ -327,12 +363,12 @@ export function ExportPage({
   }
 
   function updateTimelineStart(value: number) {
-    const next = clampNumber(value, 0, Math.max(0, timelineEnd - 0.1));
+    const next = clampNumber(value, 0, Math.max(0, timelineEnd - 1 / frameRate));
     setDraft({ ...draft, startTime: formatTimelineTime(next) });
   }
 
   function updateTimelineEnd(value: number) {
-    const next = clampNumber(value, Math.min(timelineStart + 0.1, timelineDuration || value), timelineDuration || value);
+    const next = clampNumber(value, Math.min(timelineStart + 1 / frameRate, timelineDuration || value), timelineDuration || value);
     setDraft({ ...draft, endTime: formatTimelineTime(next) });
   }
 
@@ -374,6 +410,29 @@ export function ExportPage({
       return;
     }
     seekTimeline(value);
+  }
+
+  function markerControls(marker: 'start' | 'playhead' | 'end', value: number) {
+    return {
+      role: 'slider',
+      'aria-valuemin': marker === 'end' ? timelineStart : 0,
+      'aria-valuemax': marker === 'start' ? timelineEnd : timelineDuration,
+      'aria-valuenow': value,
+      'aria-valuetext': formatTimelineTime(value),
+      onKeyDown(event: React.KeyboardEvent<HTMLButtonElement>) {
+        if (!canUseTimeline) return;
+        let next;
+        if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = timelineDuration;
+        else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
+          const step = event.key === 'ArrowLeft' || event.key === 'ArrowDown' ? -1 : 1;
+          next = event.shiftKey ? value + step : (Math.round(value * frameRate) + step) / frameRate;
+        } else return;
+        event.preventDefault();
+        if (marker === 'playhead') videoRef.current?.pause();
+        updateTimelineMarker(marker, next);
+      }
+    };
   }
 
   function startTimelineDrag(event: React.PointerEvent<HTMLElement>, marker?: 'start' | 'playhead' | 'end') {
@@ -529,7 +588,7 @@ export function ExportPage({
             <div className="path-row">
               <input
                 value={draft.cleanPath}
-                onChange={(event) => setDraft({ ...draft, cleanPath: event.target.value })}
+                onChange={(event) => changeSourcePath(event.target.value)}
                 placeholder={isLinux ? '/var/lib/bili-record-2k/recordings/xxx.clean.mp4' : 'C:\\Videos\\xxx.clean.mp4'}
               />
               {canPickServerPath ? (
@@ -538,13 +597,13 @@ export function ExportPage({
                   type="button"
                   title="选择原始录像文件"
                   disabled={pathPickerBusy}
-                  onClick={() => chooseDraftPath('video', draft.cleanPath || state.settings.outputDir, (nextPath) => setDraft({ ...draft, cleanPath: nextPath }))}
+                  onClick={() => chooseDraftPath('video', draft.cleanPath || state.settings.outputDir, changeSourcePath)}
                 >
                   <FileVideo size={18} />
                 </button>
               ) : null}
             </div>
-            <p className="field-help">从上面的历史录像选择时通常会自动填好。</p>
+            <p className="field-help">可选择历史录像，也可填写录像库内未列出的文件路径。</p>
           </label>
 
           <label className="field">
@@ -608,6 +667,12 @@ export function ExportPage({
               <Scissors size={18} />
               <span>片段</span>
             </div>
+            {mediaSource ? (
+              <button type="button" className="text-button" aria-pressed={showStylePreview}
+                onClick={() => setShowStylePreview(visible => !visible)}>
+                {showStylePreview ? '隐藏示例弹幕' : '显示示例弹幕'}
+              </button>
+            ) : null}
           </div>
 
           <div className={`clip-preview${previewIsPortrait ? ' is-portrait' : ''}`} style={previewFrameStyle}>
@@ -660,13 +725,15 @@ export function ExportPage({
                     void describePreviewError(event.currentTarget);
                   }}
                 />
-                <DanmakuStylePreview
-                  preset={draft.stylePreset}
-                  layout={draft.styleLayout}
-                  overlayMode={draft.overlayMode}
-                  videoInfo={previewVideoInfo}
-                  onLayoutChange={(styleLayout) => setDraft({ ...draft, styleLayout })}
-                />
+                {showStylePreview && !previewError && !activePreviewProgress ? (
+                  <DanmakuStylePreview
+                    preset={draft.stylePreset}
+                    layout={draft.styleLayout}
+                    overlayMode={draft.overlayMode}
+                    videoInfo={previewVideoInfo}
+                    onLayoutChange={(styleLayout) => setDraft({ ...draft, styleLayout })}
+                  />
+                ) : null}
                 {activePreviewProgress ? (
                   <div className="clip-preview-progress">
                     <JobProgress progress={activePreviewProgress} />
@@ -674,14 +741,14 @@ export function ExportPage({
                       className="wide-button danger"
                       type="button"
                       disabled={busy.has('export-preview-cancel')}
-                      onClick={() => run('export-preview-cancel', recorder.cancelExportPreview)}
+                      onClick={() => run('export-preview-cancel', () => recorder.cancelExportPreview(activePreviewProgress.id))}
                     >
                       <Square size={17} />
                       {activePreviewProgress.status === 'queued' ? '取消排队预览' : '取消兼容预览'}
                     </button>
                   </div>
                 ) : null}
-                {previewError ? (
+                {previewError && !activePreviewProgress ? (
                   <div className="clip-preview-error">
                     <CircleAlert size={24} />
                     <span>{previewError}</span>
@@ -740,7 +807,8 @@ export function ExportPage({
                 style={{ left: `${selectionLeft}%` }}
                 disabled={!canUseTimeline}
                 aria-label="入点"
-                title="入点"
+                title="入点 · 方向键微调一帧，Shift + 方向键调整一秒"
+                {...markerControls('start', timelineStart)}
                 onPointerDown={(event) => {
                   event.stopPropagation();
                   startTimelineDrag(event, 'start');
@@ -752,7 +820,8 @@ export function ExportPage({
                 style={{ left: `${playheadLeft}%` }}
                 disabled={!canUseTimeline}
                 aria-label="播放点"
-                title="播放点"
+                title="播放点 · 方向键微调一帧，Shift + 方向键调整一秒"
+                {...markerControls('playhead', playheadTime)}
                 onPointerDown={(event) => {
                   event.stopPropagation();
                   startTimelineDrag(event, 'playhead');
@@ -764,7 +833,8 @@ export function ExportPage({
                 style={{ left: `${selectionLeft + selectionWidth}%` }}
                 disabled={!canUseTimeline}
                 aria-label="出点"
-                title="出点"
+                title="出点 · 方向键微调一帧，Shift + 方向键调整一秒"
+                {...markerControls('end', timelineEnd)}
                 onPointerDown={(event) => {
                   event.stopPropagation();
                   startTimelineDrag(event, 'end');
@@ -786,7 +856,7 @@ export function ExportPage({
                     disabled={!canUseTimeline}
                     title="从当前播放位置开始"
                     aria-label="从当前播放位置开始"
-                    onClick={() => updateTimelineStart(playheadTime)}
+                    onClick={() => updateTimelineStart(videoRef.current?.currentTime ?? playheadTime)}
                   >
                     <SkipBack size={17} />
                   </button>
@@ -810,7 +880,7 @@ export function ExportPage({
                     disabled={!canUseTimeline}
                     title="从当前播放位置结束"
                     aria-label="从当前播放位置结束"
-                    onClick={() => updateTimelineEnd(playheadTime)}
+                    onClick={() => updateTimelineEnd(videoRef.current?.currentTime ?? playheadTime)}
                   >
                     <SkipForward size={17} />
                   </button>
@@ -846,7 +916,7 @@ export function ExportPage({
             {isLinux ? <p className="field-help">请填写 Linux 服务端绝对路径。</p> : null}
           </label>
 
-          <div className="settings-grid">
+          <div className="settings-grid clip-encoding-fields">
             <label className="field">
               <span>导出版本</span>
               <select
@@ -894,6 +964,19 @@ export function ExportPage({
             </label>
           </div>
 
+          {draft.mode === 'clean' && (
+            <div className="toggle-list">
+              <Toggle label="精确剪辑" checked={Boolean(draft.preciseCut)}
+                onChange={preciseCut => setDraft({ ...draft, preciseCut })} />
+              <p className="field-help">
+                {draft.preciseCut ? '重新编码所选范围，按画面帧裁剪。耗时较长，画质可能略有变化。'
+                  : /\.mkv$/i.test(draft.cleanPath) && draftStart > 0
+                    ? 'MKV 入点没有对齐关键帧时，会自动转码所选片段。'
+                    : '默认快速封装，文件可能含入点前的解码帧，末尾可能多几帧。'}
+              </p>
+            </div>
+          )}
+
           <section className="danmaku-style-editor" aria-label="烧录样式与预览">
             <div className="danmaku-style-editor-heading">
               <div>
@@ -916,7 +999,10 @@ export function ExportPage({
                   className={draft.stylePreset === option.value ? 'danmaku-style-preset active' : 'danmaku-style-preset'}
                   type="button"
                   aria-pressed={draft.stylePreset === option.value}
-                  onClick={() => setDraft({ ...draft, stylePreset: option.value, styleLayout: {} })}
+                  onClick={() => {
+                    setShowStylePreview(true);
+                    setDraft({ ...draft, stylePreset: option.value, styleLayout: {} });
+                  }}
                 >
                   <strong>{option.shortLabel}</strong>
                 </button>
@@ -976,7 +1062,7 @@ export function ExportPage({
           <button
             className="wide-button fill"
             type="button"
-            disabled={!selectedRecording || !draft.danmakuPath || busy.has('scene-tracks')}
+            disabled={!(selectedRecording || sourceNameValid) || !selectedValid || !draft.danmakuPath || busy.has('scene-tracks')}
             onClick={() =>
               run('scene-tracks', async () => {
                 const sceneStylePreset =
@@ -1039,6 +1125,13 @@ export function ExportPage({
                     <small>
                       {filename(item.outputPath || item.cleanPath)} · {item.startTime} - {item.endTime}
                     </small>
+                    {state.exportProgress?.id !== item.id ? (
+                      <button className="wide-button danger" type="button"
+                        disabled={busy.has(`cancel-queued-${item.id}`)}
+                        onClick={() => run(`cancel-queued-${item.id}`, () => recorder.cancelExport(item.id))}>
+                        <Square size={16} />取消排队
+                      </button>
+                    ) : null}
                   </div>
                 ))}
               </div>
@@ -1104,7 +1197,7 @@ export function ExportPage({
             </div>
             {!exportedClipsError && !visibleExportedClips.length ? <p className="field-help">暂未找到已导出的片段。完成后会显示在这里，刷新页面也会保留。</p> : null}
           </div>
-          {result ? (
+          {result && (!result.queued || pendingResult) ? (
             <div className="result-lines">
               {result.queued ? <PathLine label="队列状态" value={result.message || '已加入导出队列'} /> : null}
               {result.mode === 'subtitles' ? (
@@ -1130,12 +1223,7 @@ export function ExportPage({
                 </button>
               ) : null}
             </div>
-          ) : (
-            <div className="empty-state compact-empty">
-              <Scissors size={36} />
-              <span>选择录像和时间段后开始导出</span>
-            </div>
-          )}
+          ) : null}
         </section>
       </section>
     </>

@@ -67,3 +67,20 @@ test('complete avatar manifests resolve a local image for the recording UID', as
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('a burst of avatar lookups coalesces manifest writes and always flushes the final set', async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-avatar-batch-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const service = new LiveRecordService();
+  const session = recordingPaths(root, 'batch');
+  service.lookupBiliAvatarForOverlay = async () => '';
+  const original = service.scheduleAvatarManifestWrite.bind(service);
+  let writes = 0;
+  service.scheduleAvatarManifestWrite = (...args) => { writes++; return original(...args); };
+  for (let uid = 1; uid <= 250; uid++) service.queueRecordingAvatarCapture(session, { uid });
+  assert.equal(await service.flushAvatarCapture(session), true);
+  assert.equal(writes, 1);
+  const payload = JSON.parse(await fsp.readFile(session.avatarManifestPath, 'utf8'));
+  assert.equal(payload.entries.length, 250);
+  assert.equal(session.avatarCapture.manifestTimer, null);
+});

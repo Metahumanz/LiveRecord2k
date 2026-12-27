@@ -9,6 +9,8 @@ const path = require('node:path');
 // packaging tests during an ordinary development pass.
 const GROUPS = {
   integration: [
+    'server-bindings.test.cjs',
+    'recording-flow.test.cjs',
     'optimization-regression.test.cjs',
     'recording-merge.test.cjs',
     'recording-stability.test.cjs',
@@ -19,6 +21,7 @@ const GROUPS = {
     'recording-cleanup.test.cjs',
     'nonblocking.test.cjs',
     'file-stream-lifecycle.test.cjs',
+    'live-preview.test.cjs',
     'burn-queue.test.cjs',
     'export-queue.test.cjs',
     'scene-mux-recovery-integration.test.cjs',

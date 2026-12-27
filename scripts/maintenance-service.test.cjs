@@ -192,3 +192,68 @@ test('确认失败和服务停止都不会保留未完成的维护清理计划',
   const serviceSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', 'app', 'service.cjs'), 'utf8');
   assert.match(serviceSource, /this\.clearMaintenanceCleanupPlans\(\);/);
 });
+
+test('confirmation is bound to the exact scan, including nested files, merged output and in-flight jobs', async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-confirm-change-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  for (const change of ['source', 'output', 'new-sidecar', 'new-avatar', 'preview', 'export', 'burn']) {
+    const dir = path.join(root, change);
+    await fsp.mkdir(dir);
+    const { sourcePath, mergedPath } = await createMergedGroup(dir);
+    const avatars = path.join(dir, 'session-part.danmaku.avatars');
+    await fsp.mkdir(avatars);
+    await fsp.writeFile(path.join(avatars, 'one.png'), 'avatar');
+    const service = createService(dir);
+    addMergedRecording(service, sourcePath, mergedPath);
+    const scan = await service.cleanupMergedSegmentResiduals();
+    assert.equal(scan.fileCount, 2);
+    if (change === 'source') await fsp.appendFile(sourcePath, 'modified');
+    if (change === 'output') await fsp.appendFile(mergedPath, 'modified');
+    if (change === 'new-sidecar') await fsp.writeFile(path.join(dir, 'session-part.danmaku.css'), 'new');
+    if (change === 'new-avatar') await fsp.writeFile(path.join(avatars, 'two.png'), 'new');
+    if (change === 'preview') service.exportPreview = { status: 'running', sourcePath };
+    if (change === 'export') service.exportQueue.push({ cleanPath: sourcePath });
+    if (change === 'burn') service.burnQueue.push({ recording: { cleanPath: sourcePath } });
+    const result = await service.applyMaintenanceCleanupPlan(scan.scanId);
+    assert.equal(result.operationNotice.kind, 'error', change);
+    assert.equal(await fileExists(sourcePath), true, change);
+    assert.equal(await fileExists(path.join(avatars, 'one.png')), true, change);
+    assert.equal(await fileExists(mergedPath), true, change);
+    assert.equal(service.maintenanceCleanupPlans.size, 0);
+    assert.equal(service.manualCleanupSourcePaths.size, 0);
+  }
+});
+
+test('groups that failed to scan are never added to an executable cleanup plan', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-skip-cleanup-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const { sourcePath, mergedPath } = await createMergedGroup(dir);
+  const service = createService(dir);
+  addMergedRecording(service, sourcePath, mergedPath);
+  service.exportQueue.push({ cleanPath: sourcePath });
+  const scan = await service.cleanupMergedSegmentResiduals();
+  assert.equal(scan.skippedGroupCount, 1);
+  assert.equal(scan.fileCount, 0);
+  service.exportQueue.length = 0;
+  await service.applyMaintenanceCleanupPlan(scan.scanId);
+  assert.equal(await fileExists(sourcePath), true);
+});
+
+test('successful cleanup retains unrelated files and clips with a similar source prefix', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-own-sidecars-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const { sourcePath, mergedPath } = await createMergedGroup(dir);
+  const service = createService(dir);
+  addMergedRecording(service, sourcePath, mergedPath);
+  service.recordings.push(service.normalizeRecording({ cleanPath: sourcePath }));
+  const keep = ['session-part.danmaku.notes.mp4', 'session-part.clean.mp4.metadata.json.bak',
+    'session-part.clip_0-5.clean.mp4', 'session-part.clean.mkv', 'other.clean.mp4'];
+  if (process.platform === 'linux') keep.push('SESSION-PART.danmaku.ass');
+  for (const file of keep) await fsp.writeFile(path.join(dir, file), 'keep');
+  const scan = await service.cleanupMergedSegmentResiduals();
+  assert.deepEqual(scan.items.map(item => item.path), [sourcePath]);
+  await service.applyMaintenanceCleanupPlan(scan.scanId);
+  assert.equal(await fileExists(sourcePath), false);
+  assert.equal(service.recordings.some(row => row.cleanPath === sourcePath), false);
+  for (const file of keep) assert.equal(await fsp.readFile(path.join(dir, file), 'utf8'), 'keep');
+});

@@ -16,7 +16,7 @@ async function start() {
   const desktopParent = process.ppid;
   const service = new LiveRecordService();
   const desktopSession = process.platform === 'darwin' && process.env.BILI_RECORD_DESKTOP_SESSION_DIR;
-  await service.init();
+  await service.init({ deferBackground: true });
   const vite = DEV_MODE ? await createViteMiddleware() : null;
   const port = getRuntimePort(service.settings.serverPort);
   const host = getRuntimeHost(service.settings.serverHost);
@@ -54,6 +54,9 @@ async function start() {
   });
 
   server.listen(port, host, () => {
+    // Only the instance that owns the port may resume monitoring, inspect
+    // interrupted captures or launch the hardware probe.
+    service.startBackgroundWork();
     console.log(`哔哩录播 2K WebUI 已启动: ${url}`);
     console.log(`实际监听: ${listenLabel}`);
     if (host === '0.0.0.0' || host === '::') {

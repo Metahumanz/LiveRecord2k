@@ -18,6 +18,23 @@ function formatFfmpegSeconds(value) {
   return seconds.toFixed(3).replace(/\.?0+$/, '') || '0';
 }
 
+function formatFrameSeek(value, inputPath, fps) {
+  // FFmpeg discards pictures strictly before an input seek. Rounding the
+  // 599th 30000/1001 frame up to 19.987s skips it and shifts a whole chunk.
+  // Our Matroska sources have millisecond clocks, MP4 seeks use AV_TIME_BASE.
+  const scale = /\.mkv$/i.test(inputPath) ? 1000 : 1_000_000;
+  let seconds = Math.max(0, Number(value) || 0);
+  const rate = Number(fps);
+  if (Number.isFinite(rate) && rate > 0) {
+    // Restore an exact frame time only when it rounds to the supplied
+    // millisecond. An arbitrary cut between frames still seeks forward.
+    const frameTime = Math.round(seconds * rate) / rate;
+    if (Math.abs(frameTime - seconds) <= 0.000500001) seconds = frameTime;
+  }
+  const ticks = seconds * scale;
+  return String(Math.floor(ticks + Number.EPSILON * ticks) / scale);
+}
+
 function isHevcCodec(codec) {
   const value = String(codec || '').toLowerCase();
   return value.includes('hevc') || value.includes('h265') || value.includes('x265');
@@ -182,7 +199,11 @@ function greatestCommonDivisor(left, right) {
 }
 
 function escapeFilterPath(filePath) {
-  return String(filePath || '').replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+  let value = String(filePath || '');
+  if (process.platform === 'win32' || /^(?:[a-z]:[\\/]|\\\\)/i.test(value)) value = value.replace(/\\/g, '/');
+  // Escape option delimiters first, then close and reopen the graph's outer
+  // single quotes around each escaped apostrophe. No shell is involved.
+  return value.replace(/[\\':]/g, '\\$&').replace(/'/g, "'\\''");
 }
 
 // Keep the ASS filter spelling in exactly one place. Apart from being easier
@@ -854,7 +875,7 @@ function createRecordingArgs({ streamUrl, headers, outputPath, maxDurationSec, s
     '-nostats',
     '-progress',
     'pipe:2',
-    '-y',
+    '-n',
     '-fflags',
     '+discardcorrupt',
     '-rw_timeout',
@@ -971,7 +992,7 @@ function createBurnArgs({
     cudaOutput: sceneCuda && sceneCudaDecode && String(decoder?.value || decoder || '').toLowerCase() === 'cuda'
   });
   if (inputSeek && hasStart) {
-    args.push('-ss', formatFfmpegSeconds(inputSeekStart));
+    args.push('-ss', formatFrameSeek(inputSeekStart, cleanPath, fps));
   }
   args.push('-i', cleanPath);
   if (!inputSeek && hasStart) {
@@ -1085,7 +1106,7 @@ function createBurnRawVideoArgs({
     device: avatarCompositeBackend === 'cuda' && decoder === 'cuda' ? avatarCompositeDevice : '',
     sourceCodec
   });
-  if (inputSeek && hasStart) args.push('-ss', formatFfmpegSeconds(inputSeekStart));
+  if (inputSeek && hasStart) args.push('-ss', formatFrameSeek(inputSeekStart, cleanPath, fps));
   args.push('-i', cleanPath);
   if (!inputSeek && hasStart) args.push('-ss', formatFfmpegSeconds(startTime));
   if (hasDuration) args.push('-t', formatFfmpegSeconds(duration));
@@ -1439,7 +1460,9 @@ function createPreviewHlsArgs({
   segmentPattern,
   codec,
   decoder = 'software',
-  sourceCodec = ''
+  sourceCodec = '',
+  copyVideo = false,
+  duration = 0
 }) {
   const args = [
     '-hide_banner',
@@ -1449,23 +1472,16 @@ function createPreviewHlsArgs({
     '-err_detect',
     'ignore_err'
   ];
-  appendHardwareDecodeInputArgs(args, decoder, { sourceCodec });
-  args.push(
-    '-i',
-    inputPath,
-    '-map',
-    '0:v:0',
-    '-map',
-    '0:a?',
-    '-vf',
-    `${createBoundedEvenScaleFilter(1280, 720)},format=yuv420p`,
-  );
-  appendWhitelistedVideoEncoderArgs(args, {
-    codec,
-    quality: 28,
-    preset: 'veryfast',
-    preview: true
-  });
+  if (!copyVideo) appendHardwareDecodeInputArgs(args, decoder, { sourceCodec });
+  args.push('-i', inputPath, '-map', '0:v:0', '-map', '0:a:0?');
+  if (Number(duration) > 0) args.push('-t', formatFfmpegSeconds(duration));
+  if (copyVideo) {
+    if (getNativeSoftwareDecoder(sourceCodec) !== 'h264') throw new Error('仅支持直接封装 H.264 临时录像预览。');
+    args.push('-c:v', 'copy');
+  } else {
+    args.push('-vf', `${createBoundedEvenScaleFilter(1280, 720)},format=yuv420p`);
+    appendWhitelistedVideoEncoderArgs(args, { codec, quality: 28, preset: 'veryfast', preview: true });
+  }
   args.push(
     '-c:a',
     'aac',
@@ -1978,17 +1994,19 @@ function runJetsonNativeDecodeCudaSceneJob({
 }
 
 function createClipCopyArgs({ cleanPath, outputPath, startTime, duration, container }) {
+  // Output-side -ss with stream copy discards the GOP containing the in point.
+  // MP4 edit lists keep its decode preroll without displaying it to the user.
   const args = [
     '-hide_banner',
     '-y',
+    '-nostats', '-progress', 'pipe:2',
     '-fflags',
     '+genpts+discardcorrupt',
     '-err_detect',
     'ignore_err',
+    ...(startTime > 0 ? ['-ss', formatFfmpegSeconds(startTime)] : []),
     '-i',
     cleanPath,
-    '-ss',
-    formatFfmpegSeconds(startTime),
     '-t',
     formatFfmpegSeconds(duration),
     '-map',
@@ -2000,9 +2018,26 @@ function createClipCopyArgs({ cleanPath, outputPath, startTime, duration, contai
     '-dn',
     '-sn',
     '-avoid_negative_ts',
-    'make_zero'
+    container === 'mp4' ? 'disabled' : 'make_zero'
   ];
   if (container === 'mp4') {
+    args.push('-use_editlist', '1', '-movflags', '+faststart');
+  }
+  args.push(outputPath);
+  return args;
+}
+
+// Decoding from the preceding keyframe lets FFmpeg discard preroll and
+// stop on the selected presentation clock, independent of packet order.
+function createAccurateClipArgs({ cleanPath, outputPath, startTime, duration, fps, codec, sourceCodec, container }) {
+  const args = ['-hide_banner', '-nostats', '-progress', 'pipe:2', '-y', '-fflags', '+genpts+discardcorrupt'];
+  appendHardwareDecodeInputArgs(args, 'software', { sourceCodec });
+  args.push('-ss', formatFrameSeek(startTime, cleanPath, fps), '-i', cleanPath, '-t', formatFfmpegSeconds(duration),
+    '-map', '0:v:0', '-map', '0:a?', '-dn', '-sn', '-vsync', '0');
+  appendWhitelistedVideoEncoderArgs(args, { codec, quality: 18, preset: 'veryfast' });
+  args.push('-c:a', 'aac', '-b:a', '192k');
+  if (container === 'mp4') {
+    if (isHevcCodec(codec)) args.push('-tag:v', 'hvc1');
     args.push('-movflags', '+faststart');
   }
   args.push(outputPath);
@@ -2707,18 +2742,24 @@ async function mergeDanmakuFiles(segments, outputPath, options = {}) {
       }
       completed += sizes[index];
       options.onProgress?.({ completed, total, unit: 'bytes', eventCount });
-      offset += getSegmentDurationForMerge(segment, segments[index + 1]);
+      // A normalized intermediate may have different start/end packet
+      // boundaries. Use the exact windows supplied to the concat demuxer.
+      const window = Number(options.durations?.[index]);
+      offset += Number.isFinite(window) && window > 0 ? Number(window.toFixed(6))
+        : getSegmentDurationForMerge(segment, segments[index + 1]);
     }
   } finally { await output.close(); }
 }
 
 function getSegmentDurationForMerge(segment, nextSegment) {
-  const duration = Number(
-    segment?.timelineHealth?.videoDurationSec ||
-      segment?.timingInfo?.videoDurationSec ||
-      segment?.durationSec ||
-      0
-  );
+  const health = segment?.timelineHealth;
+  const timing = segment?.timingInfo;
+  // Video DTS can stop several frames before the last B-frame is shown.
+  // Accumulating DTS here advances the subtitles at every reconnection.
+  const decodeEnd = Number(health?.videoDurationSec || timing?.videoDurationSec || 0);
+  const reorder = Math.max(0, Number(health?.videoReorderAllowanceSec || timing?.videoReorderAllowanceSec || 0));
+  const duration = Number(health?.videoPresentationDurationSec || timing?.videoPresentationDurationSec ||
+    (decodeEnd > 0 && decodeEnd + reorder) || segment?.durationSec || 0);
   if (Number.isFinite(duration) && duration > 0) {
     return duration;
   }
@@ -2756,7 +2797,9 @@ module.exports = {
   getJetsonGstreamerBitrate,
   appendWhitelistedVideoEncoderArgs,
   formatFfmpegSeconds,
+  formatFrameSeek,
   formatGstreamerFramerate,
+  escapeFilterPath,
   createAssFilter,
   createRecordingArgs,
   createMp4FinalizeArgs,
@@ -2778,6 +2821,7 @@ module.exports = {
   runJetsonNativeDecodeSceneEncodeJob,
   runJetsonNativeDecodeCudaSceneJob,
   createClipCopyArgs,
+  createAccurateClipArgs,
   createSceneAssRemuxArgs,
   createConcatCopyArgs,
   createMergeKeyframeHeaderArgs,

@@ -296,15 +296,15 @@ export function RoomCard({
         ) : null}
 
         {room.burnProgress ? <JobProgress progress={room.burnProgress} /> : null}
-        {room.burnProgress?.status === 'running' ? (
+        {room.burnProgress?.status === 'running' || room.burnProgress?.status === 'queued' ? (
           <button
             className="wide-button danger fill"
             type="button"
             disabled={busy.has(`cancel-burn-${roomKey}`)}
-            onClick={() => run(`cancel-burn-${roomKey}`, () => recorder.cancelBurnDanmaku(room.id))}
+            onClick={() => run(`cancel-burn-${roomKey}`, () => recorder.cancelBurnDanmaku(room.id, room.burnProgress?.id))}
           >
             <Square size={17} />
-            中断生成弹幕视频
+            {room.burnProgress.status === 'queued' ? '取消排队烧录' : '中断生成弹幕视频'}
           </button>
         ) : null}
 
@@ -454,9 +454,11 @@ export function RoomCard({
 export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: () => void }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
-  const temporaryPath = room.currentRecording?.capturePath || '';
+  const temporaryPath = room.recording && room.currentRecording?.containerStage === 'capturing'
+    ? room.currentRecording.capturePath || '' : '';
   const canPreviewTemporary = Boolean(temporaryPath);
   const [previewMode, setPreviewMode] = useState<'recording' | 'live'>('live');
+  const selectedCapture = previewMode === 'recording' ? temporaryPath : '';
   const [temporaryPreviewVersion, setTemporaryPreviewVersion] = useState(Date.now());
   const [loading, setLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState('');
@@ -473,10 +475,12 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
     let cancelled = false;
     let retryTimer: number | undefined;
     let liveRetryCount = 0;
+    let playingSince = 0;
     let triedNetworkRecovery = false;
     let triedMediaRecovery = false;
     let nativeErrorHandler: (() => void) | null = null;
     let unsubscribePreviewState: (() => void) | null = null;
+    let previewJobId: string | undefined;
     const video = videoRef.current;
     if (!video) {
       return;
@@ -484,8 +488,9 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
     const player = video;
 
     function resetPlayer() {
-      hlsRef.current?.destroy();
+      const previous = hlsRef.current;
       hlsRef.current = null;
+      previous?.destroy();
       if (nativeErrorHandler) {
         player.removeEventListener('error', nativeErrorHandler);
         nativeErrorHandler = null;
@@ -499,6 +504,10 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
       if (cancelled || previewMode !== 'live') {
         return;
       }
+      // A downloaded fragment alone is not proof that this browser can
+      // decode it. Only restore the retry budget after stable playback.
+      if (playingSince && Date.now() - playingSince >= 15000) liveRetryCount = 0;
+      playingSince = 0;
       if (liveRetryCount >= 3) {
         setLoading(false);
         setError(`实时预览播放失败：${detail || '网络连接中断'}`);
@@ -521,6 +530,7 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
       }
       return new Promise<ExportPreviewResult>((resolve, reject) => {
         const inspect = (state: AppState) => {
+          if (cancelled) return;
           const proxy = state.previewProxy;
           if (proxy?.id === nextPreview.id && proxy.ready) {
             unsubscribePreviewState?.();
@@ -529,6 +539,14 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
             return;
           }
           const progress = state.previewProgress;
+          if ((proxy && proxy.id !== nextPreview.id) ||
+              (progress && progress.id !== nextPreview.jobId) ||
+              (proxy?.id === nextPreview.id && (proxy.status === 'error' || proxy.status === 'cancelled'))) {
+            unsubscribePreviewState?.();
+            unsubscribePreviewState = null;
+            reject(new Error(proxy?.id === nextPreview.id && proxy.message ? proxy.message : '兼容预览已切换或取消。'));
+            return;
+          }
           if (
             progress &&
             progress.id === nextPreview.jobId &&
@@ -555,14 +573,16 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
       try {
         resetPlayer();
 
-        if (previewMode === 'recording' && !temporaryPath) {
+        if (previewMode === 'recording' && !selectedCapture) {
           setError('当前还没有可预览的临时录像。');
           return;
         }
         let previewUrl = '';
         if (previewMode === 'recording') {
-          let nextPreview = await recorder.startExportPreview({ cleanPath: temporaryPath });
+          let nextPreview = await recorder.startExportPreview({ cleanPath: selectedCapture });
+          previewJobId = nextPreview.jobId;
           if (cancelled) {
+            if (previewJobId) void recorder.cancelExportPreview(previewJobId).catch(() => {});
             return;
           }
           if (!nextPreview.ready) {
@@ -578,7 +598,9 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
           }
           previewUrl = nextPreview.previewUrl;
         } else {
-          const nextPreview = await recorder.startPreview(room.id);
+          const hevc = 'video/mp4; codecs="hvc1.1.6.L93.B0"';
+          const canPlayHevc = Boolean(player.canPlayType(hevc) || window.MediaSource?.isTypeSupported?.(hevc));
+          const nextPreview = await recorder.startPreview(room.id, { preferAvc: !canPlayHevc || liveRetryCount > 0 });
           previewUrl = nextPreview.previewUrl;
         }
         if (cancelled) {
@@ -588,7 +610,14 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
         player.muted = previewMode === 'live';
         player.autoplay = previewMode === 'live';
         player.playsInline = true;
-        nativeErrorHandler = () => scheduleLiveRetry('播放器无法读取实时流');
+        nativeErrorHandler = () => {
+          if (cancelled) return;
+          if (previewMode === 'live') scheduleLiveRetry('播放器无法读取实时流');
+          else {
+            setLoading(false);
+            setError('播放器无法读取临时录像，请稍后刷新预览。');
+          }
+        };
 
         if (player.canPlayType('application/vnd.apple.mpegurl')) {
           player.addEventListener('error', nativeErrorHandler);
@@ -618,10 +647,11 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
             player.play().catch(() => {});
           });
           hls.on(Hls.Events.FRAG_LOADED, () => {
+            if (cancelled || hlsRef.current !== hls) return;
             setLoading(false);
           });
           hls.on(Hls.Events.ERROR, (_event, data) => {
-            if (!data.fatal) {
+            if (cancelled || hlsRef.current !== hls || !data.fatal) {
               return;
             }
             const detail = data.details || data.type;
@@ -630,7 +660,7 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
               setError(`临时录像 HLS 预览失败：${detail}`);
               return;
             }
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !triedNetworkRecovery) {
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !triedNetworkRecovery && !/manifest/i.test(detail)) {
               triedNetworkRecovery = true;
               setLoading(true);
               hls.startLoad();
@@ -650,6 +680,7 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
         setLoading(false);
         setError('当前浏览器不支持 HLS 实时预览。');
       } catch (err) {
+        if (cancelled) return;
         const message = err instanceof Error ? err.message : String(err);
         if (previewMode === 'live') {
           scheduleLiveRetry(message);
@@ -664,19 +695,22 @@ export function LivePreviewModal({ room, onClose }: { room: RoomState; onClose: 
       }
     }
 
+    const onPlaying = () => { playingSince = Date.now(); };
+    player.addEventListener('playing', onPlaying);
     start();
     return () => {
       cancelled = true;
+      player.removeEventListener('playing', onPlaying);
       if (retryTimer) {
         window.clearTimeout(retryTimer);
       }
       unsubscribePreviewState?.();
       resetPlayer();
-      if (previewMode === 'recording') {
-        void recorder.cancelExportPreview().catch(() => {});
+      if (previewJobId) {
+        void recorder.cancelExportPreview(previewJobId).catch(() => {});
       }
     };
-  }, [room.id, previewMode, temporaryPath, temporaryPreviewVersion]);
+  }, [room.id, previewMode, selectedCapture, temporaryPreviewVersion]);
 
   return (
     <div className="preview-backdrop">

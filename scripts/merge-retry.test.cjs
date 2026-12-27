@@ -357,7 +357,7 @@ test('manual selection merges complete segments chronologically and preserves so
   assert.equal(rescanned.find(row => row.cleanPath === merged.cleanPath).roomTitle, '录制时的原始标题');
   const events = (await fsp.readFile(merged.danmakuPath, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(events.length, 2);
-  assert.ok(events[1].time > events[0].time);
+  assert.ok(Math.abs(events[1].time - 1.2) < 0.01, JSON.stringify(events));
 });
 
 test('mixed merge transcodes only incompatible segments and validates original-to-encoded boundaries', async t => {
@@ -498,14 +498,17 @@ test('merge watchdog terminates an FFmpeg process whose media timestamp stops pr
   assert.ok(Date.now() - startedAt < 5000);
 });
 
-test('faststart finalization survives the media watchdog but retains a bounded timeout', async () => {
+test('faststart finalization survives the media watchdog but retains a bounded timeout', async t => {
+  // Keep a real process and pipe. Advance the watchdog only once the
+  // relevant output is delivered, independent of child startup latency.
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100000 });
   let finalized = 0;
   const run = (tail, finalizationTimeoutMs) => runFfmpegJob(process.execPath, ['-e',
     "process.stderr.write('time=00:00:10.000\\nStarting second pass: moving the moov'); setTimeout(() => process.stderr.write(' atom to the beginning of the file\\n'), 30); " + tail], () => {}, {
       progressStallTimeoutMs: 200,
       finalizationTimeoutMs,
       progressValueFromText: parseFfmpegProgressTime,
-      onFinalizationStart: () => finalized++
+      onFinalizationStart: () => { finalized++; t.mock.timers.tick(1000); }
     });
   await run('setTimeout(() => process.exit(0), 800)', 1500);
   await assert.rejects(run('setInterval(() => {}, 100)', 600), error =>
@@ -513,10 +516,13 @@ test('faststart finalization survives the media watchdog but retains a bounded t
   assert.equal(finalized, 2);
 });
 
-test('reserved MP4 index flush at the known media end gets bounded finalization time without a faststart log', async () => {
+test('reserved MP4 index flush at the known media end gets bounded finalization time without a faststart log', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100000 });
   const reasons = [];
   const run = (time, tail, finalizationTimeoutMs = 1600) => runFfmpegJob(process.execPath, ['-e',
-    `process.stderr.write('out_time_us=${Math.round(time * 1_000_000)}\\nprogress=continue\\n'); ${tail}`], () => {}, {
+    `process.stderr.write('out_time_us=${Math.round(time * 1_000_000)}\\nprogress=continue\\n'); ${tail}`], text => {
+      if (text.includes('progress=continue')) t.mock.timers.tick(1000);
+    }, {
       progressStallTimeoutMs: 200, finalizationTimeoutMs,
       finalizationMediaDurationSec: 13979.14,
       progressValueFromText: parseFfmpegProgressTime,
@@ -533,11 +539,14 @@ test('reserved MP4 index flush at the known media end gets bounded finalization 
   assert.deepEqual(reasons, ['media-end', 'media-end']);
 });
 
-test('fast concat final progress can precede the trailer by 37 media seconds without being a stalled middle segment', async () => {
+test('fast concat final progress can precede the trailer by 37 media seconds without being a stalled middle segment', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100000 });
   const run = async (lastTime) => {
     const reasons = [];
     const job = runFfmpegJob(process.execPath, ['-e',
-      `process.stderr.write('out_time_us=13890000000\\n'); setTimeout(() => process.stderr.write('out_time_us=${lastTime * 1_000_000}\\n'), 100); setTimeout(() => process.exit(0), 800);`], () => {}, {
+      `process.stderr.write('out_time_us=13890000000\\n'); setTimeout(() => process.stderr.write('out_time_us=${lastTime * 1_000_000}\\n'), 100); setTimeout(() => process.exit(0), 800);`], text => {
+        t.mock.timers.tick(text.includes('13890000000') ? 100 : 1000);
+      }, {
         progressStallTimeoutMs: 250, finalizationTimeoutMs: 1600,
         finalizationMediaDurationSec: 13979.135625,
         progressValueFromText: parseFfmpegProgressTime,
@@ -549,8 +558,23 @@ test('fast concat final progress can precede the trailer by 37 media seconds wit
   await tail.job;
   assert.deepEqual(tail.reasons, ['media-end']);
   const middle = await run(13900);
-  await assert.rejects(middle.job, error => error.code === 'FFMPEG_NO_PROGRESS');
+  await assert.rejects(middle.job, error => error.code === 'FFMPEG_NO_PROGRESS' && error.ffmpegLastProgressValue === 13900);
   assert.deepEqual(middle.reasons, []);
+});
+
+test('split timestamps and coalesced media progress lines reach the watchdog intact', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100000 });
+  const values = [];
+  let finalized;
+  await runFfmpegJob(process.execPath, ['-e',
+    "process.stderr.write('out_time_us=100'); setTimeout(() => process.stderr.write('0000\\rout_time_us=9800000\\nprogress=end\\n'), 30)"
+  ], text => {
+    const value = parseFfmpegProgressTime(text);
+    if (Number.isFinite(value)) values.push(value);
+  }, { progressStallTimeoutMs: 200, finalizationMediaDurationSec: 10,
+    onFinalizationStart: reason => { finalized = reason; } });
+  assert.deepEqual(values, [1, 9.8]);
+  assert.equal(finalized, 'media-end');
 });
 
 test('a source PTS boundary offset is advisory when measured A/V duration remains in sync', () => {
