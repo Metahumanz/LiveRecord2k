@@ -216,6 +216,12 @@ jobs:
           done
           "$temp_dir/usr/lib/bili-record-2k/bin/node" --check "$temp_dir/usr/lib/bili-record-2k/server.bundle.cjs"
           "$temp_dir/usr/lib/bili-record-2k/bin/node" --check "$temp_dir/usr/lib/bili-record-2k/linux-update.cjs"
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            app_dir="$temp_dir/usr/lib/bili-record-2k"
+            BR2K_ARM64_FONT_TEST=1 BR2K_FONT_TEST_FFMPEG="$app_dir/bin/ffmpeg-full" \
+              BR2K_ARM64_SAMPLE_DIR="$app_dir/assets/jetson-self-test" \
+              "$app_dir/bin/node" --test scripts/arm64-ffmpeg-text.test.cjs
+          fi
           unit_output=$(systemd-analyze verify "$temp_dir"/usr/lib/systemd/system/*.service "$temp_dir"/usr/lib/systemd/system/*.path 2>&1 || true)
           echo "$unit_output"
           if grep -Eiq 'unknown lvalue|failed to parse|bad unit file setting' <<<"$unit_output"; then

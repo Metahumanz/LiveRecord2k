@@ -52,7 +52,13 @@ async function writeAtomic(filePath, payload, mode = 0o600) {
 }
 
 async function migrateBootstrapStore(input, environment) {
-  const store = input && typeof input === 'object' ? input : {};
+  const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (!isObject(input) || ('settings' in input && !isObject(input.settings)) ||
+      ('rooms' in input && (!Array.isArray(input.rooms) || !input.rooms.every(isObject))) ||
+      ('recordings' in input && !Array.isArray(input.recordings))) {
+    throw new Error('已有录像配置结构无效，拒绝用默认值覆盖。');
+  }
+  const store = input;
   store.schemaVersion = 2;
   store.settings = store.settings && typeof store.settings === 'object' ? store.settings : {};
   store.rooms = Array.isArray(store.rooms) ? store.rooms : [];
@@ -74,17 +80,19 @@ async function migrateBootstrapStore(input, environment) {
     if (environment.BILI_RECORD_AUTO_UPDATE) settings.autoUpdateEnabled = environment.BILI_RECORD_AUTO_UPDATE === '1';
     if (firstBootstrap) settings.configBootstrapVersion = 1;
   }
-  const legacyPassword = String(settings.accessPassword || '');
+  const legacyPassword = String(settings.accessPassword || settings.legacyAccessPassword || '');
   const bootstrapPassword = applyBootstrap ? String(environment.BILI_RECORD_AUTH_PASSWORD || '') : '';
-  const passwordToMigrate = legacyPassword || bootstrapPassword;
+  const explicitReset = environment.BILI_RECORD_APPLY_BOOTSTRAP === '1' && Boolean(bootstrapPassword);
+  const passwordToMigrate = explicitReset ? bootstrapPassword : legacyPassword || bootstrapPassword;
   // An explicit installer password is a password reset request, even if the
   // previous settings already contain a hash.  Legacy plaintext is migrated
   // only when no hash exists.
-  if ((bootstrapPassword || !settings.accessPasswordHash) && passwordToMigrate) {
+  if ((explicitReset || !settings.accessPasswordHash) && passwordToMigrate) {
     if (passwordToMigrate.length < 8) throw new Error('首次或旧版管理密码至少需要 8 位。');
     settings.accessPasswordHash = await hashPassword(passwordToMigrate);
   }
   delete settings.accessPassword;
+  delete settings.legacyAccessPassword;
   return store;
 }
 
@@ -112,35 +120,47 @@ async function sanitizeBootstrapEnvironment(environmentPath, environment) {
   await writeAtomic(environmentPath, payload, 0o640);
 }
 
-async function main() {
-  const environmentRaw = await readNoFollow(ENV_PATH, { maxBytes: 1024 * 1024 }).catch((error) => {
+async function bootstrapConfiguration(environmentPath = ENV_PATH, storePath = STORE_PATH) {
+  const environmentRaw = await readNoFollow(environmentPath, { maxBytes: 1024 * 1024 }).catch((error) => {
     if (error.code === 'ENOENT') return '';
     throw error;
   });
   const environment = parseEnvironment(environmentRaw);
   let storeRaw = '';
   let store = {};
+  let recovered = false;
   try {
-    storeRaw = await readNoFollow(STORE_PATH);
+    try {
+      storeRaw = await readNoFollow(storePath);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      storeRaw = await readNoFollow(`${storePath}.backup`);
+      recovered = true;
+    }
     store = JSON.parse(storeRaw);
   } catch (error) {
     if (error.code !== 'ENOENT') throw new Error(`拒绝覆盖无法解析或不安全的 settings.json：${error.message}`);
   }
   const firstBootstrap = Number(store?.settings?.configBootstrapVersion || 0) < 1;
   const applyBootstrap = firstBootstrap || environment.BILI_RECORD_APPLY_BOOTSTRAP === '1';
+  const plaintext = Boolean(store?.settings?.accessPassword || store?.settings?.legacyAccessPassword);
   store = await migrateBootstrapStore(store, environment);
-  if (storeRaw) await writeAtomic(`${STORE_PATH}.backup`, storeRaw, 0o600);
-  await writeAtomic(STORE_PATH, `${JSON.stringify(store, null, 2)}\n`);
+  const migrated = `${JSON.stringify(store, null, 2)}\n`;
+  // A missing primary must not turn a reinstall into a fresh installation.
+  // Do not duplicate the legacy cleartext password into a new backup.
+  if (storeRaw && !recovered) await writeAtomic(`${storePath}.backup`, plaintext ? migrated : storeRaw);
+  await writeAtomic(storePath, migrated);
+  if (recovered && plaintext) await writeAtomic(`${storePath}.backup`, migrated);
   if (applyBootstrap) {
-    await sanitizeBootstrapEnvironment(ENV_PATH, environment);
+    await sanitizeBootstrapEnvironment(environmentPath, environment);
   }
 }
 
 if (require.main === module) {
-  main().catch((error) => {
+  bootstrapConfiguration().catch((error) => {
     console.error(error.stack || error.message || error);
     process.exitCode = 1;
   });
 }
 
-module.exports = { parseEnvironment, migrateBootstrapStore, writeAtomic, readNoFollow, sanitizeBootstrapEnvironment };
+module.exports = { parseEnvironment, migrateBootstrapStore, writeAtomic, readNoFollow, sanitizeBootstrapEnvironment, bootstrapConfiguration };

@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { copyRuntimeAssets } = require('./package-assets.cjs');
 
 const root = path.resolve(__dirname, '..');
 const packagingRoot = path.join(root, 'packaging', 'linux');
@@ -93,7 +94,7 @@ async function populatePayload(targetRoot, { version, packageType, arch, serverB
   ]);
   await fsp.copyFile(serverBundle, path.join(appDir, 'server.bundle.cjs'));
   await fsp.cp(path.join(root, 'dist'), path.join(appDir, 'dist'), { recursive: true });
-  await fsp.cp(path.join(root, 'assets'), path.join(appDir, 'assets'), { recursive: true });
+  await copyRuntimeAssets(root, appDir);
   await fsp.copyFile(process.execPath, path.join(binDir, 'node'));
   await copyBundledArm64SceneGraphFfmpeg(binDir, arch);
   await copyBundledArm64GpuSceneRenderer(binDir, arch);

@@ -173,6 +173,11 @@ test('startup cache migration removes obsolete preview and source-repair caches 
   try {
     await fsp.mkdir(path.join(previewCacheDir, 'preview-a'), { recursive: true });
     await fsp.writeFile(path.join(previewCacheDir, 'preview-a', 'index.m3u8'), '#EXTM3U\n', 'utf8');
+    const mixed = path.join(previewCacheDir, 'mixed');
+    await fsp.mkdir(mixed);
+    await fsp.writeFile(path.join(mixed, 'index.m3u8'), '#EXTM3U\n');
+    await fsp.writeFile(path.join(mixed, 'keep.clean.mp4'), 'original');
+    await fsp.writeFile(path.join(previewCacheDir, 'keep.txt'), 'notes');
     await fsp.mkdir(path.join(legacyRepairCacheDir, 'repair-a'), { recursive: true });
     await fsp.writeFile(path.join(legacyRepairCacheDir, 'repair-a', 'source.remux.mkv'), 'old-remux', 'utf8');
     await fsp.writeFile(
@@ -196,7 +201,10 @@ test('startup cache migration removes obsolete preview and source-repair caches 
     assert.equal(migrated.previewEntriesRemoved, 1);
     assert.equal(migrated.clearedLegacyRepairCache, true);
     assert.equal(migrated.legacyRepairEntriesRemoved, 1);
-    assert.deepEqual(await fsp.readdir(previewCacheDir), []);
+    assert.deepEqual((await fsp.readdir(previewCacheDir)).sort(), ['keep.txt', 'mixed']);
+    assert.equal(await fsp.readFile(path.join(mixed, 'keep.clean.mp4'), 'utf8'), 'original');
+    assert.equal(await fsp.readFile(path.join(mixed, 'index.m3u8'), 'utf8'), '#EXTM3U\n');
+    assert.equal(await fsp.readFile(path.join(previewCacheDir, 'keep.txt'), 'utf8'), 'notes');
     await assert.rejects(fsp.stat(legacyRepairCacheDir), { code: 'ENOENT' });
     assert.equal(await fsp.readFile(recordingPath, 'utf8'), 'recording-must-not-be-deleted');
     assert.equal(await fsp.readFile(service.storePath, 'utf8'), '{"rooms":[]}');
@@ -927,7 +935,7 @@ test('reachable missing directories can still be created through the bounded pat
   }
 });
 
-test('Windows system-drive directories do not depend on a PowerShell probe startup', async (t) => {
+test('Windows system-drive probing and creation both avoid PowerShell startup', async (t) => {
   if (process.platform !== 'win32') {
     t.skip('Windows-specific local-drive behavior');
     return;
@@ -935,10 +943,17 @@ test('Windows system-drive directories do not depend on a PowerShell probe start
   const service = new LiveRecordService();
   const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-path-local-'));
   const targetDir = path.join(tempDir, 'new-recording-directory');
+  const originalDrive = process.env.SystemDrive;
+  const mkdir = t.mock.method(fsp, 'mkdir');
   try {
+    // Windows runners may place the temporary folder on another local volume.
+    process.env.SystemDrive = path.parse(tempDir).root.slice(0, 2);
     await service.ensureDirectoryReady(targetDir, { label: '本地测试目录', timeoutMs: 250 });
+    assert.ok(mkdir.mock.calls.some(call => call.arguments[0] === targetDir));
     assert.equal((await fsp.stat(targetDir)).isDirectory(), true);
   } finally {
+    if (originalDrive === undefined) delete process.env.SystemDrive;
+    else process.env.SystemDrive = originalDrive;
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
 });
@@ -990,6 +1005,12 @@ test('tray polling stays off the window thread and uses callback coordinates', (
   assert.match(traySource, /case WM_TRAY_POLL_COMPLETE/);
   assert.match(traySource, /GET_X_LPARAM\(wparam\)/);
   assert.match(traySource, /Shell_NotifyIconGetRect/);
+  assert.match(traySource, /CreateThread\(NULL, 0, shutdown_thread/);
+  assert.doesNotMatch(traySource, /WaitForSingleObject\(g_service_process, 120000\)/);
+  assert.match(traySource, /QueryFullProcessImageNameW/);
+  assert.match(traySource, /_wcsicmp\(actual_path, expected_path\)/);
+  assert.match(traySource, /WaitForSingleObject\(process, 120000\)/);
+  assert.match(traySource, /BILI_RECORD_CONFIG_DIR/);
 });
 
 test('Windows installer does not launch a legacy tray executable while the app is stopped', () => {
@@ -1000,13 +1021,14 @@ test('Windows installer does not launch a legacy tray executable while the app i
   assert.match(installerSource, /OpenMutexW\(i 0x00100000, i 0, w "Local\\BiliRecord2K\.Tray"\)/);
   assert.match(installerSource, /FileWrite \$0 .*packageType.*installer/);
   assert.match(installerSource, /Delete "\$INSTDIR\\install-type\.json"/);
-  for (const stopFunction of [installStop, uninstallStop]) {
-    assert.match(stopFunction, /IsTrayRunning/);
-    assert.ok(stopFunction.indexOf('IsTrayRunning') < stopFunction.indexOf('--request-shutdown'));
-    assert.match(stopFunction, /StrCmp "\$0" "1" 0 forceStop/);
-    assert.match(stopFunction, /ExecToLog \/TIMEOUT=125000 .*--request-shutdown/);
-    assert.match(stopFunction, /ExecToLog \/TIMEOUT=10000 .*taskkill\.exe/);
-  }
+  assert.match(installStop, /!insertmacro StopTarget ""/);
+  assert.match(uninstallStop, /!insertmacro StopTarget "un\."/);
+  const stop = installerSource.match(/!macro StopTarget PREFIX([\s\S]*?)!macroend/)?.[1] || '';
+  assert.ok(stop.indexOf('IsTrayRunning') >= 0 && stop.indexOf('IsTrayRunning') < stop.indexOf('--request-shutdown'));
+  assert.match(stop, /StrCmp "\$0" "1" 0 done/);
+  assert.match(stop, /ExecToLog \/TIMEOUT=125000 .*br2k-stop\.exe" --request-shutdown "\$INSTDIR\\BiliRecord2K\.exe"/);
+  assert.match(stop, /SetErrorLevel 2[\s\S]*Abort/);
+  assert.doesNotMatch(installerSource, /taskkill|TerminateProcess/i);
 });
 
 test('录像目录权限探测会创建、写入、读取并删除自己的临时文件，不触碰历史内容', async () => {

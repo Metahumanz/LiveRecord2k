@@ -40,7 +40,7 @@ const {
   appendLog,
   copyUntrustedPackage
 } = require('../packaging/linux/linux-update.cjs');
-const { migrateBootstrapStore } = require('../packaging/linux/bootstrap-config.cjs');
+const { migrateBootstrapStore, bootstrapConfiguration } = require('../packaging/linux/bootstrap-config.cjs');
 const { LiveRecordService } = require('../src/server/app/service.cjs');
 
 function resolveJetPackR35FfmpegPath() {
@@ -555,6 +555,35 @@ test('Linux bootstrap hashes legacy plaintext and ignores credentials after the 
   assert.equal(installerReset.settings.autoUpdateEnabled, false);
   assert.match(installerReset.settings.accessPasswordHash, /^scrypt\$/);
   assert.notEqual(installerReset.settings.accessPasswordHash, 'scrypt$old');
+});
+
+test('Linux package bootstrap restores a missing primary and does not persist plaintext into the backup', async t => {
+  const { verifyAccessPassword } = require('../src/server/app/auth.cjs');
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-bootstrap-recovery-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const store = path.join(root, 'settings.json');
+  const backup = store + '.backup';
+  const env = path.join(root, 'environment');
+  const old = { settings: { outputDir: '/recordings-keep', configBootstrapVersion: 1,
+    accessPassword: 'legacy-test-password', serverPort: 5678 }, rooms: [{ id: '42' }] };
+  await fsp.writeFile(backup, JSON.stringify(old));
+  await fsp.writeFile(env, 'BILI_RECORD_APPLY_BOOTSTRAP=1\nBILI_RECORD_AUTH_PASSWORD=replacement-test-password\n');
+  await bootstrapConfiguration(env, store);
+  for (const file of [store, backup]) {
+    const text = await fsp.readFile(file, 'utf8');
+    assert.doesNotMatch(text, /legacy-test-password|replacement-test-password/);
+    const restored = JSON.parse(text);
+    assert.equal(restored.settings.outputDir, '/recordings-keep');
+    assert.equal(restored.settings.serverPort, 5678);
+    assert.deepEqual(restored.rooms, old.rooms);
+    assert.ok(await verifyAccessPassword('replacement-test-password', restored.settings.accessPasswordHash));
+  }
+  assert.doesNotMatch(await fsp.readFile(env, 'utf8'), /AUTH_PASSWORD|APPLY_BOOTSTRAP/);
+  const saved = await fsp.readFile(backup, 'utf8');
+  await fsp.writeFile(store, '{"rooms":"invalid"}');
+  await assert.rejects(bootstrapConfiguration(env, store), /结构无效/);
+  assert.equal(await fsp.readFile(backup, 'utf8'), saved);
+  assert.equal(await fsp.readFile(store, 'utf8'), '{"rooms":"invalid"}');
 });
 
 test('Jetson GStreamer bridge uses rawvideoparse and keeps the final mux in FFmpeg', () => {
@@ -1173,4 +1202,18 @@ test('one-click Linux installer prompts through the terminal and verifies releas
   );
   assert.match(updateServiceUnit, /Restart=no/);
   assert.doesNotMatch(updateServiceUnit, /Restart=on-failure/);
+});
+
+test('shared runtime assets retain decoder fixtures and emoji without duplicating ARM64 build inputs', async t => {
+  const { copyRuntimeAssets } = require('./package-assets.cjs');
+  const target = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-runtime-assets-'));
+  t.after(() => fsp.rm(target, { recursive: true, force: true }));
+  await copyRuntimeAssets(path.join(__dirname, '..'), target);
+  for (const file of ['app-icon.png', 'jetson-self-test/h264-sample.mp4', 'jetson-self-test/hevc-sample.mp4',
+    'emoji/twemoji-17.0.3.json.gz', 'emoji/LICENSE-GRAPHICS']) {
+    assert.ok((await fsp.stat(path.join(target, 'assets', file))).size > 0, file);
+  }
+  for (const directory of ['ffmpeg', 'scene-renderer']) {
+    await assert.rejects(fsp.stat(path.join(target, 'assets', directory)), { code: 'ENOENT' });
+  }
 });
