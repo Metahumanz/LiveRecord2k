@@ -12,7 +12,27 @@ const os = require('node:os');
 class SettingsService {
   constructor(owner, dependencies = {}) {
     this.owner = owner;
+    this.updateQueue = Promise.resolve();
+    this.pendingCommit = null;
     Object.assign(this, dependencies);
+  }
+
+  enqueueUpdate(operation) {
+    const result = this.updateQueue.then(operation);
+    this.updateQueue = result.catch(() => {});
+    return result;
+  }
+
+  async commit(settings) {
+    const write = this.owner.saveStore({ settings }).then(() => {
+      this.owner.settings = settings;
+    });
+    this.pendingCommit = write.catch(() => {});
+    try {
+      await write;
+    } finally {
+      this.pendingCommit = null;
+    }
   }
 
   createDefaultSettings() {
@@ -114,7 +134,9 @@ class SettingsService {
       autoUpdateEnabled: Boolean(settings.autoUpdateEnabled),
       updateManifestUrl: String(settings.updateManifestUrl || this.DEFAULT_UPDATE_MANIFEST_URL).trim(),
       serverHost: this.normalizeServerHost(settings.serverHost || this.DEFAULT_HOST),
-      serverPort: this.clamp(Number(settings.serverPort || this.DEFAULT_PORT), 1, 65535),
+      serverPort: Number.isInteger(Number(settings.serverPort))
+        ? this.clamp(Number(settings.serverPort || this.DEFAULT_PORT), 1, 65535)
+        : this.DEFAULT_PORT,
       accessUsername: String(settings.accessUsername || 'admin').trim().slice(0, 64) || 'admin',
       accessPasswordHash: String(settings.accessPasswordHash || ''),
       trustedProxies: this.normalizeTrustedProxyList(settings.trustedProxies),
@@ -122,7 +144,13 @@ class SettingsService {
     };
   }
 
-  async save(nextSettings, options = {}) {
+  save(nextSettings, options = {}) {
+    // Merge patches in submission order, including requests from different
+    // browser tabs. Serialising only the final file writes loses fields.
+    return this.enqueueUpdate(() => this.saveNow(nextSettings, options));
+  }
+
+  async saveNow(nextSettings, options) {
     this.assertSettingsUpdate(nextSettings);
     const owner = this.owner;
     const oldPollInterval = owner.settings.pollIntervalSec;
@@ -130,6 +158,7 @@ class SettingsService {
     const oldAccessUsername = owner.settings.accessUsername;
     const oldAccessPasswordHash = owner.settings.accessPasswordHash;
     const oldAutoUpdateEnabled = owner.settings.autoUpdateEnabled;
+    const oldUpdateSource = owner.settings.updateManifestUrl;
     const settingsUpdate = { ...(nextSettings || {}) };
     if (options.preserveCookie) {
       delete settingsUpdate.cookie;
@@ -144,6 +173,9 @@ class SettingsService {
     delete settingsUpdate.webhookBearerTokenConfigured;
     delete settingsUpdate.webhookBearerTokenClear;
     if (accessPassword) {
+      if (accessPassword.length < 8) {
+        throw this.businessError('INVALID_SETTINGS', '访问密码至少需要 8 个字符。', 400);
+      }
       settingsUpdate.accessPasswordHash = await this.hashAccessPassword(accessPassword);
     }
     if (webhookBearerToken.length > 4096) {
@@ -191,8 +223,8 @@ class SettingsService {
     // must remain the source of truth for authentication, SSE clients and room
     // monitors.  saveStore accepts the candidate specifically for this
     // prepare/commit boundary.
-    await owner.saveStore({ settings: normalizedSettings });
-    owner.settings = normalizedSettings;
+    await this.commit(normalizedSettings);
+    if (oldUpdateSource !== owner.settings.updateManifestUrl) owner.updateService?.sourceChanged();
     if (
       oldAccessUsername !== owner.settings.accessUsername ||
       oldAccessPasswordHash !== owner.settings.accessPasswordHash
@@ -269,7 +301,8 @@ class SettingsService {
         throw this.businessError('INVALID_SETTINGS', `设置项 ${key} 必须是数字。`, 400);
       }
       const value = nextSettings[key];
-      if (!Number.isFinite(value) || value < min || value > max) {
+      if (!Number.isFinite(value) || value < min || value > max ||
+          ((key === 'serverPort' || key === 'targetQn') && !Number.isInteger(value))) {
         throw this.businessError('INVALID_SETTINGS', message, 400);
       }
     }

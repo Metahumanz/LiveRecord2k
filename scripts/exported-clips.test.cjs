@@ -5,6 +5,34 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { discoverExportedClips } = require('../src/server/recording/exported-clips.cjs');
+const { LiveRecordService } = require('../src/server/app/service.cjs');
+
+test('simultaneous requests share a library scan, excluding avatar trees and retaining ambiguous source names', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-simultaneous-results-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const service = new LiveRecordService();
+  service.settings.outputDir = root;
+  const folder = path.join(root, 'session');
+  const assets = path.join(root, 'same.danmaku.avatars');
+  await fs.mkdir(folder);
+  await fs.mkdir(assets);
+  const clip = 'same.clip_3-8.clean.mp4';
+  const nearby = path.join(folder, clip);
+  const other = path.join(root, clip);
+  for (const file of [nearby, other, path.join(assets, clip)]) await fs.writeFile(file, Buffer.alloc(32768));
+  service.recordings = [folder, path.join(root, 'other-session')].map(dir => ({ cleanPath: path.join(dir, 'same.clean.mp4') }));
+  const read = fs.readdir.bind(fs);
+  const visits = [];
+  t.mock.method(fs, 'readdir', async (dir, options) => { visits.push(dir); return read(dir, options); });
+  const [a, b] = await Promise.all([service.listExportedClips(), service.listExportedClips()]);
+  assert.deepEqual(a, b);
+  assert.deepEqual(visits, [root, folder]);
+  assert.equal(a.length, 2);
+  assert.equal(a.find(row => row.outputPath === nearby).cleanPath, service.recordings[0].cleanPath);
+  assert.equal(a.find(row => row.outputPath === other).cleanPath, '');
+  await fs.unlink(other);
+  assert.equal((await service.listExportedClips()).length, 1);
+});
 
 test('old final clips in the chosen directory and source folder survive refresh without a history index', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-export-results-'));

@@ -21,7 +21,7 @@ async function main() {
   const directory = path.resolve(args['output-dir']);
   await fs.mkdir(directory, { recursive: true });
   const ffmpeg = args.ffmpeg || require('ffmpeg-static');
-  const media = await probeMediaFileInfo(ffmpeg, args.input);
+  const media = await probeMediaFileInfo(ffmpeg, args.input, { readFrameClock: true });
   const startTime = Number(args.start || 0);
   const duration = args.duration === 'full' ? media.durationSec - startTime : Number(args.duration || 30);
   const events = await readDanmakuEvents(args.danmaku);

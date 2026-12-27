@@ -6,6 +6,22 @@ const test = require('node:test');
 const { mergeDanmakuFiles } = require('../src/server/recording/ffmpeg.cjs');
 const { LiveRecordService } = require('../src/server/app/service.cjs');
 
+test('B-frame decode tails never accumulate as subtitle drift and normalized concat windows take precedence', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-merged-pts-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'events.jsonl');
+  const output = path.join(dir, 'merged.jsonl');
+  await fsp.writeFile(input, JSON.stringify({ type: 'danmaku', videoTime: 0.2, text: 'offset' }) + '\n');
+  const segments = Array.from({ length: 10 }, () => ({
+    danmakuPath: input, timelineHealth: { videoDurationSec: 28 / 30, videoPresentationDurationSec: 1 }
+  }));
+  const last = async () => JSON.parse((await fsp.readFile(output, 'utf8')).trim().split('\n').at(-1));
+  await mergeDanmakuFiles(segments, output);
+  assert.equal((await last()).videoTime, 9.2);
+  await mergeDanmakuFiles(segments, output, { durations: segments.map(() => 1.025) });
+  assert.ok(Math.abs((await last()).videoTime - 9.425) < 0.000001);
+});
+
 test('streamed danmaku merge reports bytes and events while retaining offsets, malformed-line handling and cancellation', async t => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-sidecar-progress-'));
   t.after(() => fsp.rm(dir, { recursive: true, force: true }));
@@ -61,4 +77,40 @@ test('measurable preparation stages publish progress and stop on this job cancel
     app.mergeCancelRequests.add(app.getMergeRetryKey(room.id, 'group'));
     options.onProgress({ completed: 6, total: 10, unit: 'bytes' });
   }), { code: 'MEDIA_JOB_CANCELLED' });
+});
+
+test('avatar retries reuse published files and cancellation cannot remove the prior set or unrelated files', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-avatar-retry-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const app = new LiveRecordService();
+  const source = path.join(dir, 'input.avatars.json');
+  const target = path.join(dir, 'merged.avatars.json');
+  const avatars = path.join(dir, 'merged.avatars');
+  const input = path.join(dir, 'input.avatars', 'avatar.png');
+  await fsp.mkdir(path.dirname(input));
+  await fsp.writeFile(input, 'old-pixels');
+  await fsp.writeFile(source, JSON.stringify({ captureComplete: true, entries: [
+    { uid: 42, file: 'input.avatars/avatar.png', status: 'captured' }
+  ] }));
+  const segments = [{ avatarManifestPath: source }];
+  await app.mergeAvatarManifests(segments, target);
+  const original = await app.readAvatarManifestFile(target);
+  const originalPath = original.entries[0].filePath;
+  await fsp.writeFile(path.join(avatars, 'user.txt'), 'keep');
+  const before = (await fsp.readdir(avatars)).sort();
+  await app.mergeAvatarManifests(segments, target);
+  assert.deepEqual((await fsp.readdir(avatars)).sort(), before);
+  const originalManifest = await fsp.readFile(target);
+  await fsp.writeFile(input, 'new-pixels');
+  const controller = new AbortController();
+  await assert.rejects(app.mergeAvatarManifests(segments, target, {
+    signal: controller.signal, onProgress: p => { if (p.completed) controller.abort(new Error('cancel retry')); }
+  }), /cancel retry/);
+  assert.deepEqual((await fsp.readdir(avatars)).sort(), before);
+  assert.deepEqual(await fsp.readFile(target), originalManifest);
+  await app.mergeAvatarManifests(segments, target);
+  const current = await app.readAvatarManifestFile(target);
+  assert.equal(await fsp.readFile(current.entries[0].filePath, 'utf8'), 'new-pixels');
+  assert.equal(await fsp.readFile(originalPath, 'utf8'), 'old-pixels');
+  assert.equal(await fsp.readFile(path.join(avatars, 'user.txt'), 'utf8'), 'keep');
 });

@@ -11,6 +11,7 @@ const { validateRemoteUrl } = require('./security.cjs');
 const { ffmpegEnvironment } = require('../recording/fontconfig.cjs');
 const { appendHardwareDecodeInputArgs, appendWhitelistedVideoEncoderArgs, formatFfmpegSeconds } = require('../recording/ffmpeg.cjs');
 const { scanFullMedia } = require('../recording/media-full-scan.cjs');
+const { atomicReplaceFile } = require('../recording/media-safety.cjs');
 
 let ffmpegStatic = null;
 try {
@@ -339,35 +340,23 @@ function createPreviewProxyHeaders(target, cookie, rangeHeader) {
   return headers;
 }
 
-function createPreviewProxyPath(token, targetUrl) {
-  return `/api/preview/${encodeURIComponent(token)}/${encodePreviewUrl(targetUrl)}`;
-}
-
-function encodePreviewUrl(value) {
-  return Buffer.from(String(value || ''), 'utf8').toString('base64url');
-}
-
-function decodePreviewUrl(value) {
-  return Buffer.from(String(value || ''), 'base64url').toString('utf8');
-}
-
 function isPreviewPlaylist(target, body) {
   const pathname = target.pathname.toLowerCase();
   if (pathname.endsWith('.m3u8')) {
     return true;
   }
-  const prefix = body.subarray(0, 16).toString('utf8');
+  const prefix = body.subarray(0, 16).toString('utf8').trimStart();
   return prefix.startsWith('#EXTM3U');
 }
 
-function rewriteHlsManifest(text, baseUrl, token) {
+function rewriteHlsManifest(text, baseUrl, resourcePath) {
   return String(text || '')
     .split(/\r?\n/)
-    .map((line) => rewriteHlsManifestLine(line, baseUrl, token))
+    .map((line) => rewriteHlsManifestLine(line, baseUrl, resourcePath))
     .join('\n');
 }
 
-function rewriteHlsManifestLine(line, baseUrl, token) {
+function rewriteHlsManifestLine(line, baseUrl, resourcePath) {
   const trimmed = String(line || '').trim();
   if (!trimmed) {
     return line;
@@ -375,11 +364,11 @@ function rewriteHlsManifestLine(line, baseUrl, token) {
   if (trimmed.startsWith('#')) {
     return line.replace(/URI="([^"]+)"/g, (match, uri) => {
       const resolved = resolveHlsResourceUrl(uri, baseUrl);
-      return resolved ? `URI="${createPreviewProxyPath(token, resolved)}"` : match;
+      return resolved ? `URI="${resourcePath(resolved)}"` : match;
     });
   }
   const resolved = resolveHlsResourceUrl(trimmed, baseUrl);
-  return resolved ? createPreviewProxyPath(token, resolved) : line;
+  return resolved ? resourcePath(resolved) : line;
 }
 
 function resolveHlsResourceUrl(value, baseUrl) {
@@ -1035,14 +1024,13 @@ function parseFfmpegInputProtocols(output) {
 }
 
 async function probeMediaFirstVideoPacket(ffmpegPath, filePath, options = {}) {
+  if (!ffmpegPath || !filePath) return false;
   const result = await runCapturedProcess(ffmpegPath, [
-    '-hide_banner', '-nostdin', '-loglevel', 'verbose', '-debug_ts',
-    '-i', filePath, '-t', '3', '-map', '0:v:0', '-c', 'copy', '-f', 'null', '-'
+    '-hide_banner', '-nostdin', '-loglevel', 'error',
+    '-i', filePath, '-map', '0:v:0', '-frames:v', '1',
+    ...(options.decode ? ['-threads:v', '1'] : ['-c', 'copy']), '-f', 'framecrc', '-'
   ], { timeoutMs: Number(options.timeoutMs || 8000), maxOutputBytes: 128 * 1024 });
-  const stderr = result.stderr || '';
-  return result.status === 0 && !result.timedOut &&
-    (/\bmuxer\s+<-\s+type:video\s+pkt_pts:/i.test(stderr) ||
-      /\[vost#\d+:\d+\/copy\s+@[^\]\r\n]*\]\s+muxer\s+<-\s+pts:/i.test(stderr));
+  return result.status === 0 && !result.timedOut && /^\s*0,\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*[1-9]\d*,/m.test(result.stdout || '');
 }
 
 function runCapturedProcess(command, args, options = {}) {
@@ -1584,8 +1572,9 @@ function parseTimeInput(value) {
   if (/^\d+(?:\.\d+)?$/.test(text)) {
     return Number(text);
   }
+  if (!/^(?:\d+:){1,2}\d+(?:\.\d+)?$/.test(text)) return Number.NaN;
   const parts = text.split(':').map((part) => Number(part));
-  if (parts.some((part) => !Number.isFinite(part) || part < 0) || parts.length > 3) {
+  if (parts.some((part, index) => !Number.isFinite(part) || (index > 0 && part >= 60))) {
     return Number.NaN;
   }
   while (parts.length < 3) {
@@ -1603,10 +1592,8 @@ function runFfmpegJob(ffmpegPath, args, onStderr, options = {}) {
     });
     options.onChild?.(child);
     const progressStallTimeoutMs = Math.max(0, Number(options.progressStallTimeoutMs || 0));
-    const progressValueFromText =
-      progressStallTimeoutMs > 0 && typeof options.progressValueFromText === 'function'
-        ? options.progressValueFromText
-        : null;
+    const progressValueFromText = progressStallTimeoutMs > 0
+      ? (options.progressValueFromText || parseFfmpegProgressTime) : null;
     let stderr = '';
     let settled = false;
     let stalledError = null;
@@ -1656,12 +1643,13 @@ function runFfmpegJob(ffmpegPath, args, onStderr, options = {}) {
 
     if (progressValueFromText) {
       const intervalMs = Math.max(500, Math.min(5000, Math.floor(progressStallTimeoutMs / 4) || 1000));
-      stallTimer = setInterval(triggerProgressStall, intervalMs);
+      // Let pending pipe reads report progress before acting on a late
+      // timer tick, particularly after a busy Windows event-loop turn.
+      stallTimer = setInterval(() => setImmediate(triggerProgressStall), intervalMs);
       stallTimer.unref?.();
     }
 
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString('utf8');
+    const consumeStderr = text => {
       stderr = `${stderr}${text}`.slice(-8000);
       if (!finalizingAt && /Starting second pass:\s*moving the moov atom/i.test(stderr)) {
         beginFinalization('faststart');
@@ -1672,8 +1660,8 @@ function runFfmpegJob(ffmpegPath, args, onStderr, options = {}) {
           const progressValue = Number(progressValueFromText(text));
           if (Number.isFinite(progressValue) && progressValue > lastProgressValue + 0.0001) {
             const now = Date.now();
-            if (Number.isFinite(lastProgressValue) && now > lastProgressAt) {
-              lastProgressRate = Math.max(0, (progressValue - lastProgressValue) * 1000 / (now - lastProgressAt));
+            if (Number.isFinite(lastProgressValue)) {
+              lastProgressRate = (progressValue - lastProgressValue) * 1000 / Math.max(1, now - lastProgressAt);
             }
             lastProgressValue = progressValue;
             lastProgressAt = now;
@@ -1698,9 +1686,29 @@ function runFfmpegJob(ffmpegPath, args, onStderr, options = {}) {
       // Deliver the last media timestamp before the caller switches its UI to
       // trailer/flush waiting, otherwise short muxes lose their only progress.
       if (reachedMediaEnd) beginFinalization('media-end');
+    };
+    let pendingLine = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', text => {
+      if (!progressValueFromText) return consumeStderr(text);
+      // A pipe read can contain part of a timestamp or multiple complete
+      // reports. Only complete records may advance the stall watchdog.
+      const combined = pendingLine + text;
+      let cursor = 0;
+      for (const match of combined.matchAll(/\r\n|[\r\n]/g)) {
+        const end = match.index + match[0].length;
+        consumeStderr(combined.slice(cursor, end));
+        cursor = end;
+      }
+      pendingLine = combined.slice(cursor);
+      if (pendingLine.length > 8192) {
+        consumeStderr(pendingLine.slice(0, -8192));
+        pendingLine = pendingLine.slice(-8192);
+      }
     });
     child.on('error', (error) => finish(reject, stalledError || error));
     child.on('close', (code, signal) => {
+      if (pendingLine) consumeStderr(pendingLine);
       if (stalledError) {
         stalledError.ffmpegExitCode = code;
         stalledError.ffmpegSignal = signal || '';
@@ -2168,11 +2176,27 @@ async function probeMediaFileInfo(ffmpegPath, filePath, options = {}) {
   }
   const videoInfo = parseFfmpegVideoInfo(probe.output);
   const audioInfo = parseFfmpegAudioInfo(probe.output);
-  const exactStreams = await probeExactStreamTiming(ffmpegPath, filePath, options).catch(() => null);
+  const exact = await probeExactStreamTiming(ffmpegPath, filePath, options).catch(() => null);
+  const exactStreams = exact?.streams;
   const exactVideo = exactStreams?.find((stream) => stream.codec_type === 'video');
   const exactAudio = exactStreams?.find((stream) => stream.codec_type === 'audio');
+  // Windows portable builds may have no ffprobe. An input banner rounded
+  // to 29.97 is not precise enough for hundreds of independent seeks. Ask
+  // the decoder for its rational clock once for the actual export source.
+  let frameClock;
+  if (options.readFrameClock && !exactVideo && videoInfo?.fps && !Number.isInteger(videoInfo.fps)) {
+    const clock = await runFfmpegProbe(ffmpegPath, ['-hide_banner', '-nostdin', '-threads', '2',
+      '-i', filePath, '-map', '0:v:0', '-vf', 'showinfo', '-frames:v', '1', '-f', 'null', '-'],
+    { timeoutMs: 8000, maxOutputBytes: 64 * 1024, onChild: options.onChild });
+    const match = clock.ok && /config in time_base:\s*(\d+\/\d+),\s*frame_rate:\s*(\d+\/\d+)/.exec(clock.output);
+    // A real VFR average can differ from the nominal rate by much more
+    // than the rounding of the printed banner. Keep that measured average.
+    if (match && Math.abs(parseFrameRate(match[2]) - videoInfo.fps) < 0.0051) {
+      frameClock = { timeBase: match[1], rFrameRate: match[2], fps: parseFrameRate(match[2]) };
+    }
+  }
   return {
-    durationSec: parseFfmpegDuration(probe.output),
+    durationSec: Number(exact?.format?.duration) > 0 ? Number(exact.format.duration) : parseFfmpegDuration(probe.output),
     videoInfo: videoInfo
       ? {
           ...videoInfo,
@@ -2185,7 +2209,8 @@ async function probeMediaFileInfo(ffmpegPath, filePath, options = {}) {
           colorPrimaries: exactVideo?.color_primaries && exactVideo.color_primaries !== 'unknown' ? exactVideo.color_primaries : videoInfo.colorPrimaries,
           colorTransfer: exactVideo?.color_transfer && exactVideo.color_transfer !== 'unknown' ? exactVideo.color_transfer : videoInfo.colorTransfer,
           startTime: Number.isFinite(Number(exactVideo?.start_time)) ? Number(exactVideo.start_time) : undefined,
-          fps: parseFrameRate(exactVideo?.avg_frame_rate) || parseFrameRate(exactVideo?.r_frame_rate) || videoInfo.fps
+          fps: parseFrameRate(exactVideo?.avg_frame_rate) || parseFrameRate(exactVideo?.r_frame_rate) || videoInfo.fps,
+          ...frameClock
         }
       : null,
     audioInfo: audioInfo
@@ -2227,12 +2252,12 @@ async function probeExactStreamTiming(ffmpegPath, filePath, options = {}) {
   if (!ffprobe) return null;
   const result = await runCapturedProcess(
     ffprobe,
-    ['-v', 'error', '-show_entries', 'stream=index,codec_type,avg_frame_rate,r_frame_rate,time_base,start_time,sample_aspect_ratio,color_range,color_space,color_primaries,color_transfer', '-of', 'json', filePath],
+    ['-v', 'error', '-show_entries', 'format=duration:stream=index,codec_type,avg_frame_rate,r_frame_rate,time_base,start_time,sample_aspect_ratio,color_range,color_space,color_primaries,color_transfer', '-of', 'json', filePath],
     { timeoutMs: Math.max(5_000, Number(options.timeoutMs || 8_000)), maxOutputBytes: 128 * 1024, onChild: options.onChild }
   );
   if (result.status !== 0 || result.timedOut || result.error) return null;
   const parsed = JSON.parse(String(result.stdout || '{}'));
-  return Array.isArray(parsed.streams) ? parsed.streams : [];
+  return Array.isArray(parsed.streams) ? parsed : null;
 }
 
 async function probeMediaTimelineInfo(ffmpegPath, filePath, mediaInfo = {}, options = {}) {
@@ -2262,7 +2287,7 @@ async function probeMediaTimelineInfo(ffmpegPath, filePath, mediaInfo = {}, opti
 }
 
 function parseDebugTimestamp(line, field) {
-  const match = new RegExp(`${field}_time:([-+]?\\d+(?:\\.\\d+)?)`, 'i').exec(String(line || ''));
+  const match = new RegExp(`${field}_time:([-+]?\\d+(?:\\.\\d+)?(?:e[+-]?\\d+)?)`, 'i').exec(String(line || ''));
   const value = Number(match?.[1]);
   return Number.isFinite(value) ? value : Number.NaN;
 }
@@ -2277,6 +2302,7 @@ async function scanMediaPacketTimeline(ffmpegPath, filePath, selector, options =
     let residual = '';
     let settled = false;
     const result = {
+      seekPts: null,
       firstPts: null,
       firstDts: null,
       lastPts: null,
@@ -2316,6 +2342,7 @@ async function scanMediaPacketTimeline(ffmpegPath, filePath, selector, options =
       const dts = parseDebugTimestamp(text, 'pkt_dts');
       if (!Number.isFinite(pts) && !Number.isFinite(dts)) return;
       const clipStart = Number(options.startTimeSec);
+      if (result.seekPts === null && Number.isFinite(pts)) result.seekPts = pts;
       // Input seeking may land on the preceding keyframe.  Ignore those
       // packets and keep the first packet actually inside the requested clip;
       // otherwise a long-GOP file would report the keyframe PTS as the clip's
@@ -2326,7 +2353,9 @@ async function scanMediaPacketTimeline(ffmpegPath, filePath, selector, options =
       }
       result.packetCount += 1;
       if (Number.isFinite(pts)) {
-        if (result.firstPts === null) result.firstPts = pts;
+        // B-frames can arrive after the first in-range P-frame in decode
+        // order. The earliest presentation time is the actual clip boundary.
+        if (result.firstPts === null || (clipStart > 0 && pts < result.firstPts)) result.firstPts = pts;
         if (result.lastPts !== null && pts + 0.0005 < result.lastPts) {
           result.ptsMonotonic = false;
           result.ptsBackwardCount += 1;
@@ -2356,7 +2385,10 @@ async function scanMediaPacketTimeline(ffmpegPath, filePath, selector, options =
           ...(options.packetSampleFromEnd
             ? ['-sseof', `-${Math.max(1, sampleDurationSec || 3)}`, '-i', filePath]
             : Number.isFinite(Number(options.startTimeSec)) && Number(options.startTimeSec) > 0
-              ? ['-ss', formatFfmpegSeconds(options.startTimeSec), '-copyts', '-i', filePath]
+              // The raw demuxer lines above already contain source PTS.
+              // -copyts makes the output -t stop at an absolute timestamp,
+              // often before a late clip has reached its first in-range packet.
+              ? ['-ss', formatFfmpegSeconds(options.startTimeSec), '-i', filePath]
               : ['-i', filePath]),
           ...(sampleDurationSec && !options.packetSampleFromEnd ? ['-t', String(sampleDurationSec)] : []),
           '-map',
@@ -2434,6 +2466,7 @@ async function probeMediaClipTimelineInfo(ffmpegPath, filePath, startTimeSec, du
   return {
     clipStartSec: start,
     clipDurationSec: duration,
+    seekVideoPts: video.seekPts,
     firstVideoPts,
     firstVideoDts: Number.isFinite(video?.firstDts) ? video.firstDts : null,
     firstAudioPts,
@@ -2649,25 +2682,19 @@ function displayCodecName(codec) {
   return String(codec || '未知').toUpperCase();
 }
 
-function escapeFilterPath(filePath) {
-  return String(filePath).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
-}
-
 function compactLogLine(text) {
   return String(text).replace(/\s+/g, ' ').trim().slice(0, 240);
 }
 
 function parseFfmpegVideoInfo(text) {
+  const dimensions = /,\s*([1-9]\d{0,4})x([1-9]\d{0,4})(?:[\s,\[]|$)/;
   const line = String(text || '')
     .split(/\r?\n/)
-    .find((item) => /Video:/i.test(item) && /\d{3,5}x\d{3,5}/.test(item));
+    .find((item) => /Video:/i.test(item) && dimensions.test(item));
   if (!line) {
     return null;
   }
-  const sizeMatch = line.match(/,\s*(\d{3,5})x(\d{3,5})(?:[\s,\[]|$)/);
-  if (!sizeMatch) {
-    return null;
-  }
+  const sizeMatch = line.match(dimensions);
   const codecMatch = line.match(/Video:\s*([^,\r\n]+)/i);
   const profileMatch = line.match(/Video:\s*[^,(]+\s*\(([^)]+)\)/i);
   const pixelFormatMatch = line.match(/Video:\s*[^,]+,\s*([a-z0-9_]+)(?:\(([^)]*)\))?/i);
@@ -2752,14 +2779,13 @@ function guardName(level) {
 function getRuntimePort(settingsPort) {
   const argv = process.argv;
   const inline = argv.find((arg) => arg.startsWith('--port='));
-  if (inline) {
-    return clamp(Number(inline.split('=').slice(1).join('=')), 1, 65535);
-  }
   const portIndex = argv.indexOf('--port');
-  if (portIndex >= 0 && argv[portIndex + 1]) {
-    return clamp(Number(argv[portIndex + 1]), 1, 65535);
+  const port = Number(inline ? inline.slice('--port='.length) :
+    portIndex >= 0 ? argv[portIndex + 1] : settingsPort || DEFAULT_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('服务端口必须是 1 至 65535 之间的整数。');
   }
-  return clamp(Number(settingsPort || DEFAULT_PORT), 1, 65535);
+  return port;
 }
 
 function normalizeServerHost(value) {
@@ -2788,6 +2814,7 @@ function getAppRoot() {
   if (configuredRoot) {
     return path.resolve(configuredRoot);
   }
+  if (path.basename(__filename) === 'server.bundle.cjs') return __dirname;
   const execDir = path.dirname(process.execPath);
   if (process.pkg || fs.existsSync(path.join(execDir, 'dist'))) {
     return execDir;
@@ -2830,27 +2857,36 @@ function findBundledSceneGraphFfmpegPath() {
   }
 }
 
-async function preferSceneGraphCapableFfmpeg(ffmpegPath) {
+async function preferSceneGraphCapableFfmpeg(ffmpegPath, options = {}) {
   const current = String(ffmpegPath || '').trim() || 'ffmpeg';
-  const bundled = findBundledSceneGraphFfmpegPath();
+  const bundled = options.bundledPath ?? findBundledSceneGraphFfmpegPath();
   if (!bundled || bundled === current) return { path: current, fallbackReason: '' };
-  const [drawtextProbe, filtersProbe] = await Promise.all([
-    runFfmpegProbe(current, [
-    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=16x16:d=0.1',
-    '-vf', 'drawtext=text=Scene:fontsize=8:x=1:y=1', '-frames:v', '1', '-f', 'null', '-'
-    ], { timeoutMs: 8000, maxOutputBytes: 64 * 1024 }),
-    runFfmpegProbe(current, ['-hide_banner', '-filters'], { timeoutMs: 8000, maxOutputBytes: 512 * 1024 })
-  ]);
-  // The three legacy side styles are a libass visual contract. A binary with
-  // drawtext alone produces a plausible but wrong font weight, price-label
-  // centering and ASS override handling; it is not Scene Graph capable.
-  const hasAss = filtersProbe.ok && /^\s*\.\.\.\s+ass\s+V->V\s+/m.test(filtersProbe.output || '');
-  if (drawtextProbe.ok && hasAss) return { path: current, fallbackReason: '' };
-  const missing = [drawtextProbe.ok ? '' : 'drawtext', hasAss ? '' : 'libass'].filter(Boolean).join('、');
-  return {
-    path: bundled,
-    fallbackReason: `系统 FFmpeg 不满足 Scene Graph 绘制要求（缺少 ${missing || '必要滤镜'}），已自动切换内置完整 ARM64 FFmpeg。`
+  const probe = options.probe || runFfmpegProbe;
+  const inspect = async executable => {
+    const [drawtext, filters, protocols] = await Promise.all([
+      probe(executable, [
+        '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=16x16:d=0.1',
+        '-vf', 'drawtext=text=Scene:fontsize=8:x=1:y=1', '-frames:v', '1', '-f', 'null', '-'
+      ], { timeoutMs: 8000, maxOutputBytes: 64 * 1024 }),
+      probe(executable, ['-hide_banner', '-filters'], { timeoutMs: 8000, maxOutputBytes: 512 * 1024 }),
+      probe(executable, ['-hide_banner', '-protocols'], { timeoutMs: 8000, maxOutputBytes: 64 * 1024 })
+    ]);
+    const hasAss = filters.ok && /^\s*[.TSC]{3}\s+ass\s+V->V\s+/m.test(filters.output || '');
+    const https = protocols.ok && parseFfmpegInputProtocols(protocols.output).has('https');
+    const missing = [drawtext.ok ? '' : 'drawtext', hasAss ? '' : 'libass', https ? '' : 'HTTPS'].filter(Boolean).join('、');
+    return { missing, protocols, error: protocols.error || filters.error || drawtext.error };
   };
+  const system = await inspect(current);
+  if (!system.missing) return { path: current, protocolProbe: system.protocols, fallbackReason: '' };
+  // An ARM64 binary can exist and still be unusable on an older JetPack
+  // userland. Never replace the working capture command based on stat alone.
+  const candidate = await inspect(bundled);
+  if (candidate.missing) {
+    return { path: current, protocolProbe: system.protocols,
+      fallbackReason: `系统 FFmpeg 缺少 ${system.missing}，内置 ARM64 FFmpeg 自检失败，继续使用系统版本。${candidate.error || '缺少 ' + candidate.missing}` };
+  }
+  return { path: bundled, protocolProbe: candidate.protocols,
+    fallbackReason: `系统 FFmpeg 缺少 ${system.missing}，已切换到通过自检的内置 ARM64 FFmpeg。` };
 }
 
 function getAppVersion() {
@@ -2884,8 +2920,10 @@ async function requestUrlBuffer(rawUrl, options = {}, redirectCount = 0) {
   let lastError = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
+      options.signal?.throwIfAborted();
       return await requestUrlBufferOnce(rawUrl, options, redirectCount);
     } catch (error) {
+      options.signal?.throwIfAborted();
       lastError = error;
       if (attempt >= maxAttempts || !isTransientNetworkError(error)) {
         break;
@@ -2903,6 +2941,7 @@ async function requestUrlBuffer(rawUrl, options = {}, redirectCount = 0) {
 async function requestUrlBufferOnce(rawUrl, options = {}, redirectCount = 0) {
   const target = new URL(rawUrl);
   const validation = options.validateUrl ? await options.validateUrl(target, redirectCount) : null;
+  options.signal?.throwIfAborted();
   const initialOrigin = options._initialOrigin || target.origin;
   let headers = typeof options.headersForUrl === 'function'
     ? options.headersForUrl(target, redirectCount)
@@ -2935,6 +2974,7 @@ function requestUrlDirect(target, options, redirectCount) {
         path: `${target.pathname}${target.search}`,
         method: options.method || 'GET',
         headers: options.headers || {},
+        signal: options.signal,
         lookup: options.lookup
       },
       (response) => collectUrlResponse(response, target, options, redirectCount, resolve, reject)
@@ -2984,9 +3024,12 @@ function requestFfmpegStop(child, options = {}) {
   }
   const graceful = options.graceful !== false;
   if (graceful && child.stdin && !child.stdin.destroyed) {
+    if (child.stdin.writableEnded) return;
     try {
-      child.stdin.write('q\n');
-      child.stdin.end();
+      // An FFmpeg that exits between the state check and write reports
+      // EPIPE asynchronously. Its close event still completes finalization.
+      child.stdin.once?.('error', () => {});
+      child.stdin.end('q\n');
     } catch {
       forceKillProcess(child);
     }
@@ -3047,17 +3090,14 @@ async function getFileSize(filePath) {
 }
 
 function isRecordingFileLikelyPlayable({ fileSize, elapsedSec, videoInfo }) {
-  const size = Number(fileSize || 0);
-  if (size <= 0) {
-    return false;
-  }
-  if (videoInfo && size >= 32 * 1024) {
-    return true;
-  }
-  if (Number(elapsedSec || 0) <= 20 && size >= 32 * 1024) {
-    return true;
-  }
-  return size >= MIN_PLAYABLE_BYTES && Boolean(videoInfo);
+  return Number(fileSize) >= 32 * 1024 && (Boolean(videoInfo) || Number(elapsedSec || 0) <= 20);
+}
+
+// A short static screen can be smaller than a typical container header.
+// Decode a frame for small files instead of accepting/rejecting on size alone.
+async function hasUsableVideoPayload(ffmpegPath, filePath, fileSize) {
+  const size = fileSize ?? await getFileSize(filePath);
+  return size >= 32 * 1024 || (size > 0 && await probeMediaFirstVideoPacket(ffmpegPath, filePath, { decode: true }));
 }
 
 function hasReachedSegmentLimit(session, elapsedSec) {
@@ -3117,17 +3157,23 @@ async function discoverRecordingFiles(outputDir, options = {}) {
     const scanDirectory = async () => {
       while (directoryCursor < currentDirectories.length) {
         const directory = currentDirectories[directoryCursor++];
-        const entries = await fsp.readdir(directory, { withFileTypes: true }).catch(() => []);
+        const entries = await fsp.readdir(directory, { withFileTypes: true }).catch(error => {
+          if (depth === 0 || error.code !== 'ENOENT') options.onUnreadable?.(directory, error);
+          return [];
+        });
         for (const entry of entries) {
           const filePath = path.join(directory, entry.name);
           if (entry.isDirectory()) {
-            if (depth < maxDepth) nextDirectories.push(filePath);
+            if (depth < maxDepth && !entry.name.endsWith('.danmaku.avatars') && !entry.name.startsWith('.br2k-')) {
+              nextDirectories.push(filePath);
+            }
             continue;
           }
           if (
             entry.isFile() &&
             /\.(?:clean|merged)\.(?:mp4|mkv)$/i.test(entry.name) &&
-            !/\.tmp\.|\.finalizing\.|\.clip_/i.test(entry.name)
+            !/\.tmp\.|\.finalizing\.|\.clip_/i.test(entry.name) &&
+            !options.exclude?.(filePath)
           ) {
             candidates.push(filePath);
           }
@@ -3145,7 +3191,10 @@ async function discoverRecordingFiles(outputDir, options = {}) {
   const statWorker = async () => {
     while (statCursor < candidates.length) {
       const cleanPath = candidates[statCursor++];
-      const stat = await fsp.stat(cleanPath).catch(() => null);
+      const stat = await fsp.stat(cleanPath).catch(error => {
+        if (error.code !== 'ENOENT') options.onUnreadable?.(cleanPath, error);
+        return null;
+      });
       if (stat?.isFile()) statCandidates.push({ cleanPath, stat });
     }
   };
@@ -3157,113 +3206,137 @@ async function discoverRecordingFiles(outputDir, options = {}) {
     while (cursor < selected.length) {
       const index = cursor++;
       const { cleanPath, stat } = selected[index];
-      const danmakuPath = deriveSiblingPath(cleanPath, 'danmaku', 'jsonl');
-      const metadataPath = `${cleanPath}.metadata.json`;
-      const metadata = await fsp.readFile(metadataPath, 'utf8').then(JSON.parse).catch(() => null);
-      const metadataDirectory = path.dirname(cleanPath);
-      const resolveMetadataRelativePath = (filePath) => {
-        const value = String(filePath || '').trim();
-        if (!value) return '';
-        const resolved = path.isAbsolute(value) ? path.resolve(value) : path.resolve(metadataDirectory, value);
-        return isPathInsideDirectory(resolved, metadataDirectory) ? resolved : '';
-      };
-      const resolveMergedSourcePath = (filePath) => {
-        const value = String(filePath || '').trim();
-        if (!value) return '';
-        const resolved = path.isAbsolute(value) ? path.resolve(value) : path.resolve(metadataDirectory, value);
-        const libraryRoot = path.resolve(outputDir);
-        const sourceScope = isPathInsideDirectory(metadataDirectory, libraryRoot)
-          ? path.dirname(metadataDirectory) : metadataDirectory;
-        return isPathInsideDirectory(resolved, libraryRoot) && isPathInsideDirectory(resolved, sourceScope)
-          ? resolved : '';
-      };
-      const mergedFrom = Array.isArray(metadata?.mergedFrom)
-        ? [...new Set(metadata.mergedFrom.map(resolveMergedSourcePath).filter(Boolean))]
-        : [];
-      const metadataUsable =
-        Number(metadata?.schemaVersion || 0) >= 1 &&
-        Number(metadata.fileSize) === Number(stat.size) &&
-        Math.abs(Number(metadata.fileMtimeMs) - Number(stat.mtimeMs)) < 2;
-      const danmakuInfo = metadataUsable
-        ? { eventCount: Number(metadata.eventCount || 0), durationSec: Number(metadata.danmakuDurationSec || 0) }
-        : await danmakuAss.inspectDanmakuFile(danmakuPath);
-      const eventCount = danmakuInfo.eventCount;
-      const elapsedSec = estimateRecordingDurationFromStats(cleanPath, stat);
-      const danmakuDurationSec = danmakuInfo.durationSec;
-      const valid = stat.size >= 32 * 1024;
-      let mediaInfo = metadataUsable
-        ? { durationSec: Number(metadata.durationSec || 0), videoInfo: metadata.videoInfo || null }
-        : { durationSec: 0, videoInfo: null };
-      if (valid && !metadataUsable) {
-        mediaInfo = await probeMediaFileInfo(options.ffmpegPath, cleanPath, { timeoutMs: options.probeTimeoutMs }).catch(
-          () => mediaInfo
-        );
-      }
-      recordings[index] = {
-        id: `${cleanPath}:${Math.round(stat.mtimeMs)}`,
-        ...inferRecordingIdentity({ ...metadata, cleanPath }),
-        startedAt: Number(metadata?.startedAt || parseRecordingStartedAtFromName(cleanPath) || stat.mtimeMs),
-        cleanPath,
-        danmakuPath,
-        avatarManifestPath:
-          resolveMetadataRelativePath(metadata?.avatarManifestPath) || deriveAvatarManifestPath(cleanPath),
-        sceneCachePath:
-          resolveMetadataRelativePath(metadata?.sceneCachePath) || deriveSiblingPath(cleanPath, 'scene', 'jsonl'),
-        scenePath:
-          resolveMetadataRelativePath(metadata?.scenePath) || deriveSiblingPath(cleanPath, 'scene', 'json'),
-        sceneStatus: String(metadata?.sceneStatus || ''),
-        cssPath: deriveSiblingPath(cleanPath, 'danmaku', 'css'),
-        assPath: deriveSiblingPath(cleanPath, 'danmaku', 'ass'),
-        burnedPath: deriveBurnedPath(cleanPath, 'danmaku-gift'),
-        capturePath: '',
-        containerStage: valid ? 'ready' : 'failed',
-        validReason: valid ? '' : `文件过小：${formatBytes(stat.size)}`,
-        durationSec: resolveReliableDurationSec({
-          mediaDurationSec: mediaInfo.durationSec,
-          elapsedSec,
-          danmakuDurationSec,
-          segmentDurationSec: options.segmentDurationSec
-        }),
-        danmakuDurationSec,
-        fileSize: stat.size,
-        valid,
-        eventCount,
-        sceneEventCount: Number(metadata?.sceneEventCount || 0),
-        capturedDanmakuCount: eventCount,
-        rawDanmakuCount: eventCount,
-        ignoredDanmakuCount: 0,
-        danmakuCommandCounts: {},
-        videoInfo: mediaInfo.videoInfo,
-        resolutionMerge: metadata?.resolutionMerge || null,
-        liveSessionId: String(metadata?.liveSessionId || ''),
-        mergeGroup: String(metadata?.mergeGroup || ''),
-        mergeSequence: Number(metadata?.mergeSequence || 0),
-        mergeOutputPath: resolveMetadataRelativePath(metadata?.mergeOutputPath),
-        segmentTargetDurationSec: Number(
-          metadata?.segmentTargetDurationSec ||
-            metadata?.streamMetadata?.configuredSegmentDurationSec ||
-            metadata?.streamMetadata?.segmentTargetDurationSec ||
-            0
-        ),
-        mergedFrom,
-        cleanupId: String(metadata?.cleanupId || ''),
-        segmentReason: String(metadata?.segmentReason || 'initial'),
-        streamMetadata: metadata?.streamMetadata || null,
-        timelineHealth:
-          metadata?.timelineDetails ||
-          (typeof metadata?.timelineHealth === 'string' ? { timelineHealth: metadata.timelineHealth, warnings: [] } : metadata?.timelineHealth) ||
-          null,
-        timelineHealthStatus: String(metadata?.timelineHealth || ''),
-        timingInfo: metadata?.timingInfo || null,
-        danmakuDropCounts: metadata?.danmakuDropCounts || {},
-        diagnosticsPath: metadata?.diagnosticsPath ? path.join(path.dirname(cleanPath), metadata.diagnosticsPath) : '',
-        recovery: metadata?.recovery || null,
-        metadataPath
-      };
+      recordings[index] = await readRecordingCandidate(cleanPath, stat, outputDir, options);
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, selected.length) }, () => worker()));
   return recordings.filter(Boolean);
+}
+
+async function readRecordingMetadata(cleanPath, stat, options = {}) {
+  const metadataPath = `${cleanPath}.metadata.json`;
+  try {
+    const metadata = JSON.parse(await fsp.readFile(metadataPath, 'utf8'));
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('录像元数据格式无效。');
+    // Legacy sidecars do not always include a size/mtime pair. If supplied,
+    // both must still identify this file before we can reuse its timeline.
+    if ((metadata.cleanPath && path.basename(metadata.cleanPath) !== path.basename(cleanPath)) ||
+        (metadata.fileSize != null && Number(metadata.fileSize) !== stat.size) ||
+        (metadata.fileMtimeMs != null && !(Math.abs(Number(metadata.fileMtimeMs) - stat.mtimeMs) < 2))) {
+      throw new Error('录像文件已经变化，无法复用旧的录像元数据。');
+    }
+    return metadata;
+  } catch (error) {
+    if (options.strictMetadata && error.code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+async function readRecordingCandidate(cleanPath, stat, outputDir, options = {}) {
+  const danmakuPath = deriveSiblingPath(cleanPath, 'danmaku', 'jsonl');
+  const metadataPath = `${cleanPath}.metadata.json`;
+  const metadata = await readRecordingMetadata(cleanPath, stat, options);
+  const metadataDirectory = path.dirname(cleanPath);
+  const resolveMetadataRelativePath = (filePath) => {
+    const value = String(filePath || '').trim();
+    if (!value) return '';
+    const resolved = path.isAbsolute(value) ? path.resolve(value) : path.resolve(metadataDirectory, value);
+    return isPathInsideDirectory(resolved, metadataDirectory) ? resolved : '';
+  };
+  const resolveMergedSourcePath = (filePath) => {
+    const value = String(filePath || '').trim();
+    if (!value) return '';
+    const resolved = path.isAbsolute(value) ? path.resolve(value) : path.resolve(metadataDirectory, value);
+    const libraryRoot = path.resolve(outputDir);
+    const sourceScope = isPathInsideDirectory(metadataDirectory, libraryRoot)
+      ? path.dirname(metadataDirectory) : metadataDirectory;
+    return isPathInsideDirectory(resolved, libraryRoot) && isPathInsideDirectory(resolved, sourceScope)
+      ? resolved : '';
+  };
+  const mergedFrom = Array.isArray(metadata?.mergedFrom)
+    ? [...new Set(metadata.mergedFrom.map(resolveMergedSourcePath).filter(Boolean))]
+    : [];
+  const metadataUsable =
+    Number(metadata?.schemaVersion || 0) >= 1 &&
+    Number(metadata.fileSize) === Number(stat.size) &&
+    Math.abs(Number(metadata.fileMtimeMs) - Number(stat.mtimeMs)) < 2;
+  const danmakuInfo = metadataUsable
+    ? { eventCount: Number(metadata.eventCount || 0), durationSec: Number(metadata.danmakuDurationSec || 0) }
+    : await danmakuAss.inspectDanmakuFile(danmakuPath);
+  const eventCount = danmakuInfo.eventCount;
+  const elapsedSec = estimateRecordingDurationFromStats(cleanPath, stat);
+  const danmakuDurationSec = danmakuInfo.durationSec;
+  const valid = (metadataUsable && Boolean(metadata.videoInfo) && Number(metadata.durationSec) > 0 && stat.size > 0) ||
+    await hasUsableVideoPayload(options.ffmpegPath, cleanPath, stat.size);
+  let mediaInfo = metadataUsable
+    ? { durationSec: Number(metadata.durationSec || 0), videoInfo: metadata.videoInfo || null }
+    : { durationSec: 0, videoInfo: null };
+  if (valid && !metadataUsable) {
+    mediaInfo = options.mediaInfo || await probeMediaFileInfo(options.ffmpegPath, cleanPath, { timeoutMs: options.probeTimeoutMs }).catch(
+      () => mediaInfo
+    );
+  }
+  return {
+    id: `${cleanPath}:${Math.round(stat.mtimeMs)}`,
+    ...inferRecordingIdentity({ ...metadata, cleanPath }),
+    startedAt: Number(metadata?.startedAt || parseRecordingStartedAtFromName(cleanPath) || stat.mtimeMs),
+    cleanPath,
+    danmakuPath,
+    avatarManifestPath:
+      resolveMetadataRelativePath(metadata?.avatarManifestPath) || deriveAvatarManifestPath(cleanPath),
+    sceneCachePath:
+      resolveMetadataRelativePath(metadata?.sceneCachePath) || deriveSiblingPath(cleanPath, 'scene', 'jsonl'),
+    scenePath:
+      resolveMetadataRelativePath(metadata?.scenePath) || deriveSiblingPath(cleanPath, 'scene', 'json'),
+    sceneStatus: String(metadata?.sceneStatus || ''),
+    cssPath: deriveSiblingPath(cleanPath, 'danmaku', 'css'),
+    assPath: deriveSiblingPath(cleanPath, 'danmaku', 'ass'),
+    burnedPath: deriveBurnedPath(cleanPath, 'danmaku-gift'),
+    capturePath: '',
+    containerStage: valid ? 'ready' : 'failed',
+    validReason: valid ? '' : `文件过小：${formatBytes(stat.size)}`,
+    durationSec: resolveReliableDurationSec({
+      mediaDurationSec: mediaInfo.durationSec,
+      elapsedSec,
+      danmakuDurationSec,
+      segmentDurationSec: options.segmentDurationSec
+    }),
+    danmakuDurationSec,
+    fileSize: stat.size,
+    valid,
+    eventCount,
+    sceneEventCount: Number(metadata?.sceneEventCount || 0),
+    capturedDanmakuCount: Number(metadata?.capturedDanmakuCount ?? eventCount),
+    rawDanmakuCount: Number(metadata?.rawDanmakuCount ?? eventCount),
+    ignoredDanmakuCount: Number(metadata?.ignoredDanmakuCount || 0),
+    danmakuCommandCounts: normalizeCommandCounts(metadata?.danmakuCommandCounts),
+    danmakuDropCounts: normalizeCommandCounts(metadata?.danmakuDropCounts),
+    videoInfo: mediaInfo.videoInfo,
+    resolutionMerge: metadata?.resolutionMerge || null,
+    liveSessionId: String(metadata?.liveSessionId || ''),
+    mergeGroup: String(metadata?.mergeGroup || ''),
+    mergeSequence: Number(metadata?.mergeSequence || 0),
+    mergeOutputPath: resolveMetadataRelativePath(metadata?.mergeOutputPath),
+    segmentTargetDurationSec: Number(
+      metadata?.segmentTargetDurationSec ||
+        metadata?.streamMetadata?.configuredSegmentDurationSec ||
+        metadata?.streamMetadata?.segmentTargetDurationSec ||
+        0
+    ),
+    mergedFrom,
+    cleanupId: String(metadata?.cleanupId || ''),
+    segmentReason: String(metadata?.segmentReason || 'initial'),
+    streamMetadata: metadata?.streamMetadata || null,
+    timelineHealth:
+      metadata?.timelineDetails ||
+      (typeof metadata?.timelineHealth === 'string' ? { timelineHealth: metadata.timelineHealth, warnings: [] } : metadata?.timelineHealth) ||
+      null,
+    timelineHealthStatus: String(metadata?.timelineHealth || ''),
+    timingInfo: metadata?.timingInfo || null,
+    diagnosticsPath: resolveMetadataRelativePath(metadata?.diagnosticsPath),
+    recovery: metadata?.recovery || null,
+    metadataPath
+  };
 }
 
 async function countDanmakuLines(filePath) {
@@ -3346,7 +3419,20 @@ function collectUrlResponse(response, target, options, redirectCount, resolve, r
       reject(new Error('请求重定向次数过多。'));
       return;
     }
-    resolve(requestUrlBuffer(new URL(location, target).toString(), options, redirectCount + 1));
+    try {
+      resolve(requestUrlBuffer(new URL(location, target).toString(), options, redirectCount + 1));
+    } catch (error) { reject(error); }
+    return;
+  }
+  // Preview media must reach the player before the upstream finishes.
+  // The caller owns the stream, its byte limit and cancellation from here.
+  if (options.streamResponse) {
+    if (statusCode !== 200 && statusCode !== 206 && statusCode !== 416) {
+      response.destroy();
+      reject(new Error(`预览服务器返回 HTTP ${statusCode}`));
+      return;
+    }
+    resolve({ stream: response, url: target, statusCode });
     return;
   }
   const chunks = [];
@@ -3902,8 +3988,9 @@ async function downloadFile(url, targetPath, onProgress, downloadOptions = {}) {
   if (!/^https?:\/\//i.test(String(url || ''))) {
     throw new Error('更新包下载地址无效。');
   }
-  const tmpPath = `${targetPath}.tmp`;
+  const { signal, sha256 } = downloadOptions;
   const requestOptions = {
+    signal,
     headers: {
       Accept: 'application/x-msdownload, application/vnd.microsoft.portable-executable, application/vnd.debian.binary-package, application/gzip, application/zip, application/octet-stream, */*',
       'User-Agent': `${APP_NAME}/${APP_VERSION}`
@@ -3921,15 +4008,20 @@ async function downloadFile(url, targetPath, onProgress, downloadOptions = {}) {
   for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex += 1) {
     const source = sources[sourceIndex];
     for (let attempt = 1; attempt <= maxAttemptsPerSource; attempt += 1) {
-      await fsp.rm(tmpPath, { force: true });
+      signal?.throwIfAborted();
+      const tmpPath = `${targetPath}.${crypto.randomUUID()}.tmp`;
       try {
         await downloadUrlToFile(source.url, tmpPath, requestOptions);
-        await fsp.rm(targetPath, { force: true });
-        await fsp.rename(tmpPath, targetPath);
+        signal?.throwIfAborted();
+        if (sha256 && await fileSha256(tmpPath) !== String(sha256).toLowerCase()) {
+          throw new Error('更新包 SHA256 校验失败，已放弃更新。');
+        }
+        await atomicReplaceFile(tmpPath, targetPath, { isCancelled: () => signal?.aborted });
         return;
       } catch (error) {
         lastError = error;
         await fsp.rm(tmpPath, { force: true }).catch(() => {});
+        signal?.throwIfAborted();
         const hasNextSource = sourceIndex + 1 < sources.length;
         const switchImmediately = error?.code === 'ESLOWDOWNLOAD' && hasNextSource;
         const shouldRetry = attempt < maxAttemptsPerSource && isTransientNetworkError(error) && !switchImmediately;
@@ -3971,6 +4063,7 @@ async function downloadUrlToFile(rawUrl, temporaryPath, options, redirectCount =
   if (redirectCount > Number(options.maxRedirects || 0)) throw new Error('更新包重定向次数过多。');
   const target = new URL(rawUrl);
   const validation = await options.validateUrl(target);
+  options.signal?.throwIfAborted();
   await new Promise((resolve, reject) => {
     const transport = target.protocol === 'https:' ? https : http;
     const request = transport.request(
@@ -3981,6 +4074,7 @@ async function downloadUrlToFile(rawUrl, temporaryPath, options, redirectCount =
         path: `${target.pathname}${target.search}`,
         method: 'GET',
         headers: options.headers,
+        signal: options.signal,
         lookup: validation.lookup
       },
       (response) => {
@@ -3988,10 +4082,12 @@ async function downloadUrlToFile(rawUrl, temporaryPath, options, redirectCount =
         const location = response.headers.location;
         if ([301, 302, 303, 307, 308].includes(statusCode) && location) {
           response.resume();
-          resolve(downloadUrlToFile(new URL(location, target).toString(), temporaryPath, options, redirectCount + 1));
+          try {
+            resolve(downloadUrlToFile(new URL(location, target).toString(), temporaryPath, options, redirectCount + 1));
+          } catch (error) { reject(error); }
           return;
         }
-        if (statusCode < 200 || statusCode >= 300) {
+        if (statusCode !== 200) {
           response.resume();
           reject(new Error(`更新包下载失败：HTTP ${statusCode}`));
           return;
@@ -4052,8 +4148,12 @@ async function downloadUrlToFile(rawUrl, temporaryPath, options, redirectCount =
         });
         response.on('error', fail);
         output.on('error', fail);
-        output.on('finish', () => {
+        output.on('close', () => {
           if (settled) return;
+          if (!output.writableFinished || !receivedBytes || (totalBytes && receivedBytes !== totalBytes)) {
+            fail(new Error('更新包下载不完整。'));
+            return;
+          }
           settled = true;
           clearSpeedTimer();
           options.onProgress?.({ receivedBytes, totalBytes, done: true });
@@ -4221,9 +4321,6 @@ module.exports = {
   sanitizeHeaderValue,
   createImageProxyHeaders,
   createPreviewProxyHeaders,
-  createPreviewProxyPath,
-  encodePreviewUrl,
-  decodePreviewUrl,
   isPreviewPlaylist,
   rewriteHlsManifest,
   rewriteHlsManifestLine,
@@ -4309,7 +4406,6 @@ module.exports = {
   formatDurationSeconds,
   streamScore,
   displayCodecName,
-  escapeFilterPath,
   compactLogLine,
   parseFfmpegVideoInfo,
   parseFfmpegAudioInfo,
@@ -4336,11 +4432,14 @@ module.exports = {
   killChildDirectly,
   getFileSize,
   isRecordingFileLikelyPlayable,
+  hasUsableVideoPayload,
   hasReachedSegmentLimit,
   cloneRecordingState,
   isCurrentRecordingSession,
   formatBytes,
   discoverRecordingFiles,
+  readRecordingCandidate,
+  readRecordingMetadata,
   countDanmakuLines,
   requestUrlViaHttpProxy,
   collectUrlResponse,

@@ -1,11 +1,15 @@
 const zlib = require('node:zlib');
 const { promisify } = require('node:util');
 const { performance } = require('node:perf_hooks');
+const { setImmediate: yieldToIO } = require('node:timers/promises');
 const WebSocket = require('ws');
 
 const inflate = promisify(zlib.inflate);
 const brotliDecompress = promisify(zlib.brotliDecompress);
 const MAX_WEBSOCKET_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const QUEUE_HIGH_WATER_PACKETS = 256;
+const QUEUE_HIGH_WATER_BYTES = 8 * 1024 * 1024;
+const DISPATCH_BATCH_SIZE = 128;
 const MAX_DECOMPRESSED_PAYLOAD_BYTES = 32 * 1024 * 1024;
 // A normal Bilibili batch is only one compressed layer deep and contains far
 // fewer commands than these limits.  Keep decoding bounded so a malformed
@@ -53,6 +57,10 @@ class DanmakuClient {
     this.nowWall = typeof options.nowWall === 'function' ? options.nowWall : Date.now;
     this.ws = null;
     this.heartbeatTimer = null;
+    this.authTimer = null;
+    this.closed = false;
+    this.paused = false;
+    this.queuedBytes = 0;
     this.messageQueue = Promise.resolve();
     this.queuedPackets = 0;
     this.oldestQueuedMono = 0;
@@ -68,33 +76,60 @@ class DanmakuClient {
 
   connect() {
     const host = this.pickHost();
-    this.ws = new WebSocket(host, { maxPayload: MAX_WEBSOCKET_PAYLOAD_BYTES });
+    this.ws = new WebSocket(host, { maxPayload: MAX_WEBSOCKET_PAYLOAD_BYTES, handshakeTimeout: 15000 });
     this.ws.binaryType = 'nodebuffer';
     this.ws.on('open', () => {
+      if (this.closed) return;
+      this.lastReceivedMono = this.nowMono();
       this.onOpen?.();
       this.sendAuth();
-      this.heartbeatTimer = setInterval(() => this.sendHeartbeat(), 30000);
+      this.authTimer = setTimeout(() => {
+        this.onError?.(new Error('弹幕服务器认证超时。'));
+        this.ws.terminate();
+      }, 15000);
+      this.heartbeatTimer = setInterval(() => {
+        if (!this.paused && this.nowMono() - this.lastReceivedMono >= 90000) {
+          this.onError?.(new Error('弹幕服务器长时间没有响应。'));
+          this.ws.terminate();
+          return;
+        }
+        this.sendHeartbeat();
+      }, 30000);
+      this.authTimer.unref?.();
+      this.heartbeatTimer.unref?.();
       this.sendHeartbeat();
     });
     this.ws.on('message', (data) => this.enqueueRawPacket(data));
     this.ws.on('error', (error) => this.onError?.(error));
     this.ws.on('close', (_code, reason) => {
+      this.closed = true;
+      clearTimeout(this.authTimer);
       clearInterval(this.heartbeatTimer);
       this.onClose?.(reason?.toString() || 'closed');
     });
   }
 
   enqueueRawPacket(data) {
+    if (this.closed) return this.messageQueue;
     // Capture this before Buffer conversion, decompression, and JSON parsing.
     // A congested decoder queue must never shift a danmaku event later on the
     // media timeline merely because it was parsed later.
     const receivedMono = this.nowMono();
+    this.lastReceivedMono = receivedMono;
     const envelope = {
       buffer: Buffer.from(data),
       receivedAt: this.nowWall(),
       receivedMono
     };
     this.queuedPackets += 1;
+    this.queuedBytes += envelope.buffer.length;
+    // Apply transport backpressure instead of retaining an unbounded chain
+    // of compressed buffers or dropping packets during a decoder backlog.
+    if (!this.paused && this.ws?.pause &&
+        (this.queuedPackets >= QUEUE_HIGH_WATER_PACKETS || this.queuedBytes >= QUEUE_HIGH_WATER_BYTES)) {
+      this.ws.pause();
+      this.paused = true;
+    }
     this.queuedPacketMonos.push(receivedMono);
     this.oldestQueuedMono = this.queuedPacketMonos[0] || 0;
     this.packetMetrics.received += 1;
@@ -172,8 +207,10 @@ class DanmakuClient {
         consumedBytes
       }, envelope);
     }
+    let dispatched = 0;
     for (const packet of packets) {
       if (packet.operation === DANMAKU_OP.AUTH_REPLY) {
+        clearTimeout(this.authTimer);
         this.onAuthReply?.(decodeAuthReply(packet), envelope);
         continue;
       }
@@ -198,6 +235,11 @@ class DanmakuClient {
         continue;
       }
       for (const body of bodies) {
+        // A compressed batch can contain thousands of commands. Give the
+        // JSONL writers and FFmpeg pipes a turn without losing packet order
+        // or changing the timestamp recorded before decompression.
+        if (dispatched && dispatched % DISPATCH_BATCH_SIZE === 0) await yieldToIO();
+        dispatched++;
         try {
           const command = JSON.parse(body);
           this.onCommand?.(command, envelope);
@@ -212,11 +254,17 @@ class DanmakuClient {
   }
 
   finishQueuedPacket(envelope) {
-    const lagMs = Math.max(0, this.nowMono() - Number(envelope?.receivedMono || this.nowMono()));
+    const lagMs = Math.max(0, this.nowMono() - Number(envelope?.receivedMono ?? this.nowMono()));
     this.packetMetrics.processed += 1;
     this.packetMetrics.totalQueueLagMs += lagMs;
     this.packetMetrics.maxQueueLagMs = Math.max(this.packetMetrics.maxQueueLagMs, lagMs);
     this.queuedPackets = Math.max(0, this.queuedPackets - 1);
+    this.queuedBytes -= envelope.buffer.length;
+    if (this.paused && !this.closed && this.queuedPackets <= QUEUE_HIGH_WATER_PACKETS / 2 &&
+        this.queuedBytes <= QUEUE_HIGH_WATER_BYTES / 2) {
+      this.paused = false;
+      this.ws.resume();
+    }
     this.queuedPacketMonos.shift();
     this.oldestQueuedMono = this.queuedPacketMonos[0] || 0;
     this.emitPacketMetrics('processed', envelope, lagMs);
@@ -224,7 +272,7 @@ class DanmakuClient {
 
   emitPacketMetrics(phase, envelope, latestQueueLagMs = 0) {
     const now = this.nowMono();
-    const oldestPacketWaitMs = this.oldestQueuedMono ? Math.max(0, now - this.oldestQueuedMono) : 0;
+    const oldestPacketWaitMs = this.queuedPackets ? Math.max(0, now - this.oldestQueuedMono) : 0;
     this.onPacketMetrics?.({
       phase,
       receivedAt: envelope?.receivedAt,
@@ -255,10 +303,17 @@ class DanmakuClient {
   }
 
   close(reason) {
+    this.closed = true;
+    clearTimeout(this.authTimer);
     clearInterval(this.heartbeatTimer);
     if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
+      if (this.paused) this.ws.resume();
       this.ws.close(1000, reason || 'closed');
     }
+  }
+
+  drain() {
+    return this.messageQueue;
   }
 }
 

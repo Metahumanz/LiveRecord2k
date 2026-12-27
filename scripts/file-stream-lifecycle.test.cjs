@@ -8,9 +8,40 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { LiveRecordService, pipeLocalFileToResponse } = require('../src/server/app/service.cjs');
+const { LiveRecordService } = require('../src/server/app/service.cjs');
+const { serveStatic } = require('../src/server/app/routes.cjs');
+const { gunzipSync } = require('node:zlib');
 
 const DEFAULT_FILE_SIZE = 16 * 1024 * 1024;
+
+test('static JS negotiation preserves original bytes, HEAD lengths and error responses without compressing HTML', async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-static-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const text = 'const test = "中文测试";\n'.repeat(1000);
+  const file = '/hls-filenameHash.js';
+  await fsp.writeFile(path.join(root, file), text);
+  await fsp.writeFile(path.join(root, 'index.html'), '<html>home</html>');
+  const get = async (url, encoding, method = 'GET') => {
+    const result = {};
+    await serveStatic(url, { method, headers: { 'accept-encoding': encoding } }, {
+      writeHead: (code, headers) => Object.assign(result, { code, headers }),
+      end: body => { result.body = body; }
+    }, root);
+    return result;
+  };
+  const [encoded, head] = await Promise.all([get(file, 'br, gzip'), get(file, 'gzip', 'HEAD')]);
+  assert.equal(encoded.headers['Content-Encoding'], 'gzip');
+  assert.equal(encoded.headers.Vary, 'Accept-Encoding');
+  assert.equal(encoded.body.length, head.headers['Content-Length']);
+  assert.equal(head.body, undefined);
+  assert.equal(gunzipSync(encoded.body).toString(), text);
+  const plain = await get(file, 'gzip;q=0, identity');
+  assert.equal(plain.headers['Content-Encoding'], undefined);
+  assert.equal(plain.body.toString(), text);
+  assert.equal((await get('/settings', 'gzip')).headers['Cache-Control'], 'no-cache');
+  assert.equal((await get('/missing.js', 'gzip')).code, 404);
+  assert.equal((await get('/%ZZ', 'gzip')).code, 400);
+});
 
 // 拦截 fs.createReadStream，记录每个 ReadStream 的 destroy 时机，
 // 以验证“客户端断开时必须在流自然结束前 destroy”。
@@ -49,38 +80,10 @@ async function createFileServer({ size = DEFAULT_FILE_SIZE } = {}) {
   await fsp.writeFile(filePath, Buffer.alloc(size, 0x5a));
   const tracker = trackCreateReadStream();
 
+  const service = new LiveRecordService();
+  service.settings.outputDir = tempDir;
   const server = http.createServer((request, response) => {
-    const total = size;
-    const headers = {
-      'Content-Type': 'video/mp4',
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-store'
-    };
-    const range = String(request.headers.range || '');
-    if (!range) {
-      response.writeHead(200, { ...headers, 'Content-Length': String(total) });
-      pipeLocalFileToResponse(filePath, request, response);
-      return;
-    }
-    const match = /^bytes=(\d*)-(\d*)$/i.exec(range);
-    if (!match) {
-      response.writeHead(416, { 'Content-Range': `bytes */${total}` });
-      response.end();
-      return;
-    }
-    const start = match[1] ? Number(match[1]) : 0;
-    const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
-      response.writeHead(416, { 'Content-Range': `bytes */${total}` });
-      response.end();
-      return;
-    }
-    response.writeHead(206, {
-      ...headers,
-      'Content-Length': String(end - start + 1),
-      'Content-Range': `bytes ${start}-${end}/${total}`
-    });
-    pipeLocalFileToResponse(filePath, request, response, { start, end });
+    service.serveMedia(filePath, request, response).catch(error => response.destroy(error));
   });
 
   await new Promise((resolve, reject) => {
@@ -308,4 +311,41 @@ test('多客户端同时读取：一个关闭不能影响其他连接', async ()
   } finally {
     await fixture.close();
   }
+});
+
+test('source media handles suffix byte ranges, empty ranges and HEAD without leaking streams', async t => {
+  const fixture = await createFileServer({ size: 16 });
+  t.after(() => fixture.close());
+  await fsp.writeFile(fixture.filePath, '0123456789abcdef');
+  const request = (method, range) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: fixture.port, method, headers: range ? { range } : {} },
+      response => {
+        let body = '';
+        response.on('data', chunk => { body += chunk; });
+        response.on('end', () => resolve({ body, status: response.statusCode, headers: response.headers }));
+        response.on('error', reject);
+      });
+    req.on('error', reject);
+    req.end();
+  });
+  const head = await request('HEAD');
+  assert.equal(head.status, 200);
+  assert.equal(head.headers['content-length'], '16');
+  assert.equal(head.body, '');
+  for (const range of ['bytes=-', 'bytes=-0', 'bytes=20-', 'bytes=2-0', 'bytes=a-b']) {
+    const result = await request('GET', range);
+    assert.equal(result.status, 416, range);
+    assert.equal(result.headers['content-range'], 'bytes */16');
+  }
+  assert.equal(fixture.records.length, 0);
+  for (const [range, expected, location] of [
+    ['bytes=-4', 'cdef', '12-15'], ['bytes=-999', '0123456789abcdef', '0-15'],
+    ['bytes=5-', '56789abcdef', '5-15'], ['bytes=4-9', '456789', '4-9']
+  ]) {
+    const result = await request('GET', range);
+    assert.equal(result.status, 206);
+    assert.equal(result.headers['content-range'], 'bytes ' + location + '/16');
+    assert.equal(result.body, expected);
+  }
+  await Promise.all(fixture.records.map(record => waitForStreamClosed(record)));
 });

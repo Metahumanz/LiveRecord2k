@@ -341,3 +341,51 @@ test('client subscribes to each incremental SSE event and merges it into the las
   assert.match(clientSource, /addEventListener\('auth-invalidated'/);
   assert.match(clientSource, /window\.location\.reload\(\)/);
 });
+
+test('logout and expiry close only the affected remote stream, including one waiting for drain', () => {
+  const service = new LiveRecordService();
+  const local = new FakeSseResponse();
+  const first = new FakeSseResponse();
+  const second = new BackpressuredFakeSseResponse();
+  const remote = (response, token) => {
+    service.accessAuth.sessions.set(token, { expiresAt: Date.now() + 60000 });
+    service.addClient(response, { accessRequired: true, redactCookie: true, isAuthorized: () => service.authenticateAccess(token) });
+  };
+  service.addClient(local);
+  remote(first, 'first');
+  second.backpressured = true;
+  remote(second, 'second');
+  service.logoutAccess('first');
+  assert.equal(first.ended, true);
+  assert.equal(second.ended, undefined);
+  service.accessAuth.sessions.get('second').expiresAt = Date.now() - 1;
+  service.log('info', 'only authenticated clients should receive this');
+  service.flushState();
+  assert.equal(second.ended, true);
+  assert.equal(second.listenerCount('drain'), 0);
+  assert.doesNotMatch(second.writes.join(''), /only authenticated/);
+  assert.match(local.writes.join(''), /only authenticated/);
+  service.statePublisher.heartbeat();
+  assert.equal(local.writes.at(-1), ': keep-alive\n\n');
+  local.end();
+  assert.equal(service.statePublisher.heartbeatTimer, null);
+});
+
+test('recording state transitions publish a room delta with an increasing revision and no library payload', () => {
+  const service = new LiveRecordService();
+  const response = new FakeSseResponse();
+  const room = { id: 'r', currentRecording: { startedAt: 1, cleanPath: 'r.clean.mp4' } };
+  const session = { ...room.currentRecording, state: 'waiting-first-frame', firstVideoAt: 1, mediaClock: {}, videoInfo: {} };
+  service.rooms.set(room.id, room);
+  service.recordingSessions.set(room.id, session);
+  service.addClient(response);
+  const revision = service.getState().stateRevision;
+  response.writes.length = 0;
+  service.maybeEnterRecordingState(room, session);
+  service.flushState();
+  assert.ok(service.getState().stateRevision > revision);
+  const delta = response.writes.join('');
+  assert.match(delta, /id: \d+\nevent: room/);
+  assert.doesNotMatch(delta, /event: (?:recording|settings|mediaJob|system)/);
+  response.end();
+});

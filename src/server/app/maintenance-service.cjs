@@ -3,6 +3,8 @@
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { mediaPathKey } = require('../recording/media-safety.cjs');
+const { removePreviewDirectory } = require('./export-preview.cjs');
 const {
   deriveSiblingPath,
   isPathInsideDirectory,
@@ -58,12 +60,11 @@ class MaintenanceService {
       }
     }
 
-    const entries = await fsp.readdir(previewCacheRoot, { withFileTypes: true }).catch(() => []);
     const cacheStateMatches =
       previousState?.schemaVersion === this.CACHE_STATE_SCHEMA_VERSION &&
       previousState?.appVersion === this.APP_VERSION &&
       previousState?.previewCacheVersion === this.PREVIEW_CACHE_VERSION;
-    const shouldClearPreviewCache = entries.length > 0 && !cacheStateMatches;
+    let previewEntriesRemoved = 0;
     const legacyRepairCacheStat = await fsp.lstat(legacyRepairCacheRoot).catch((error) => {
       if (error.code === 'ENOENT') {
         return null;
@@ -75,14 +76,20 @@ class MaintenanceService {
       : [];
     const shouldClearLegacyRepairCache = Boolean(legacyRepairCacheStat);
 
-    if (shouldClearPreviewCache) {
-      await fsp.rm(previewCacheRoot, { recursive: true, force: true });
+    await fsp.mkdir(previewCacheRoot, { recursive: true });
+    if (!cacheStateMatches) {
+      const entries = await fsp.readdir(previewCacheRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (await removePreviewDirectory(path.join(previewCacheRoot, entry.name), { skipUnknown: true })) {
+          previewEntriesRemoved++;
+        }
+      }
     }
     if (shouldClearLegacyRepairCache) {
       await fsp.rm(legacyRepairCacheRoot, { recursive: true, force: true });
     }
-    await fsp.mkdir(previewCacheRoot, { recursive: true });
-
+    const shouldClearPreviewCache = previewEntriesRemoved > 0;
     const nextState = {
       schemaVersion: this.CACHE_STATE_SCHEMA_VERSION,
       appVersion: this.APP_VERSION,
@@ -100,7 +107,7 @@ class MaintenanceService {
         .slice(0, 64);
       const cleanedCaches = [];
       if (shouldClearPreviewCache) {
-        cleanedCaches.push(`兼容预览缓存 ${entries.length} 项`);
+        cleanedCaches.push(`兼容预览缓存 ${previewEntriesRemoved} 项`);
       }
       if (shouldClearLegacyRepairCache) {
         cleanedCaches.push(`旧版源流修复缓存 ${legacyRepairEntries.length} 项`);
@@ -113,7 +120,7 @@ class MaintenanceService {
     return {
       cleared: shouldClearPreviewCache || shouldClearLegacyRepairCache,
       clearedPreviewCache: shouldClearPreviewCache,
-      previewEntriesRemoved: shouldClearPreviewCache ? entries.length : 0,
+      previewEntriesRemoved,
       clearedLegacyRepairCache: shouldClearLegacyRepairCache,
       legacyRepairEntriesRemoved: shouldClearLegacyRepairCache ? legacyRepairEntries.length : 0,
       previousVersion: String(previousState?.appVersion || ''),
@@ -163,7 +170,7 @@ class MaintenanceService {
       usedPercent: totalBytes > 0n ? Number(((totalBytes - freeBytes) * 10000n) / totalBytes) / 100 : 0,
       checkedAt: Date.now()
     };
-    if (path.resolve(rawPath).toLowerCase() === path.resolve(owner.settings.outputDir).toLowerCase()) {
+    if (mediaPathKey(rawPath) === mediaPathKey(owner.settings.outputDir)) {
       owner.outputDiskSpace = result;
     }
     return result;
@@ -171,9 +178,13 @@ class MaintenanceService {
 
   async refreshOutputDiskSpace() {
     const owner = this.owner;
+    const requestedPath = owner.settings.outputDir;
     try {
-      owner.outputDiskSpace = await owner.getDiskSpace(owner.settings.outputDir);
+      const result = await owner.getDiskSpace(requestedPath);
+      if (owner.settings.outputDir !== requestedPath) return owner.outputDiskSpace;
+      owner.outputDiskSpace = result;
     } catch (error) {
+      if (owner.settings.outputDir !== requestedPath) return owner.outputDiskSpace;
       owner.outputDiskSpace = {
         requestedPath: String(owner.settings.outputDir || ''),
         checkedPath: '',
@@ -258,9 +269,12 @@ class MaintenanceService {
     let deletedCount = 0;
     let failedCount = 0;
     let groupCount = 0;
-    for (const { mergedRecording, segments, cleanupId } of plan.candidates) {
+    for (const { mergedRecording, segments, cleanupId, fingerprint } of plan.candidates) {
       try {
-        const result = await owner.cleanupMergedSegmentFiles(fakeRoom, segments, mergedRecording, { cleanupId });
+        if (!fingerprint) throw new Error('缺少扫描时的文件记录，请重新扫描。');
+        const result = await owner.cleanupMergedSegmentFiles(fakeRoom, segments, mergedRecording, {
+          cleanupId, confirmedFingerprint: fingerprint
+        });
         deletedCount += Number(result?.deletedCount || 0);
         failedCount += Number(result?.failedCount || 0);
         groupCount += 1;
@@ -275,19 +289,26 @@ class MaintenanceService {
       `已执行确认的清理：扫描组 ${groupCount} 个，清理残留 ${deletedCount} 个${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}。`
     );
     owner.emitState();
-    return owner.getState();
+    return {
+      ...owner.getState(),
+      operationNotice: {
+        kind: failedCount ? 'error' : 'success',
+        title: failedCount ? '部分清理未执行' : '清理完成',
+        message: `已清理 ${deletedCount} 项。` + (failedCount ? '部分文件已变化、正在使用或不可访问，请查看日志并重新扫描。' : '')
+      }
+    };
   }
 
   async cleanupMergedSegmentResiduals(options = {}) {
     const owner = this.owner;
-    if (options.confirm) {
+    if (options.confirm === true) {
       return this.applyMaintenanceCleanupPlan(options.scanId);
     }
     const fakeRoom = { id: 'maintenance', title: '维护', anchor: '历史录像' };
     const cleanupCandidates = new Map();
     const pathKey = (filePath) => {
       const value = String(filePath || '').trim();
-      return value ? path.resolve(value).toLowerCase() : '';
+      return value ? mediaPathKey(value) : '';
     };
     const createSegmentFromPath = (cleanPath) =>
       owner.normalizeRecording({
@@ -425,12 +446,15 @@ class MaintenanceService {
       cleanupId
     }));
     const itemByPath = new Map();
+    const confirmedCandidates = [];
     let skippedGroupCount = 0;
     for (const { mergedRecording, segments, cleanupId } of candidates) {
       try {
         const preview = await owner.cleanupMergedSegmentFiles(fakeRoom, segments, mergedRecording, { cleanupId, preview: true });
+        if (!preview?.items?.length || !preview.fingerprint) continue;
+        confirmedCandidates.push({ mergedRecording, segments, cleanupId, fingerprint: preview.fingerprint });
         for (const item of preview?.items || []) {
-          const key = path.resolve(String(item.path || '')).toLowerCase();
+          const key = mediaPathKey(item.path);
           if (key && !itemByPath.has(key)) itemByPath.set(key, item);
         }
       } catch (error) {
@@ -441,7 +465,7 @@ class MaintenanceService {
     const allItems = Array.from(itemByPath.values());
     const scanId = crypto.randomUUID();
     this.pruneMaintenanceCleanupPlans();
-    owner.maintenanceCleanupPlans.set(scanId, { createdAt: Date.now(), candidates });
+    owner.maintenanceCleanupPlans.set(scanId, { createdAt: Date.now(), candidates: confirmedCandidates });
     const totalBytes = allItems.reduce((total, item) => total + Math.max(0, Number(item.sizeBytes || 0)), 0);
     owner.log(
       'info',

@@ -6,6 +6,8 @@ on:
     paths:
       - 'packaging/**'
       - 'scripts/build-linux.cjs'
+      - 'scripts/build-webui.cjs'
+      - 'scripts/package-assets.cjs'
       - 'scripts/build-msix.cjs'
       - 'scripts/linux-package.test.cjs'
       - 'scripts/msix-package.test.cjs'
@@ -14,6 +16,8 @@ on:
     paths:
       - 'packaging/**'
       - 'scripts/build-linux.cjs'
+      - 'scripts/build-webui.cjs'
+      - 'scripts/package-assets.cjs'
       - 'scripts/build-msix.cjs'
       - 'scripts/linux-package.test.cjs'
       - 'scripts/msix-package.test.cjs'

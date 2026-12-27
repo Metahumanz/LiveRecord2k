@@ -124,23 +124,27 @@ done:
   Push $0
 FunctionEnd
 
+!macro StopTarget PREFIX
+  Call ${PREFIX}IsTrayRunning
+  Pop $0
+  StrCmp "$0" "1" 0 done
+  IfFileExists "$INSTDIR\BiliRecord2K.exe" 0 done
+  ; Always run the new helper, never the installed legacy executable.
+  ; The helper matches the running tray's image path and waits for its exit.
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\br2k-stop.exe" "${RELEASE_DIR}\BiliRecord2K.exe"
+  DetailPrint "Waiting for the installed recorder to save active recordings and exit..."
+  nsExec::ExecToLog /TIMEOUT=125000 '"$PLUGINSDIR\br2k-stop.exe" --request-shutdown "$INSTDIR\BiliRecord2K.exe"'
+  Pop $0
+  StrCmp "$0" "0" done
+  SetErrorLevel 2
+  MessageBox MB_OK|MB_ICONEXCLAMATION "录制程序尚未正常退出。请等待录像保存完毕，退出托盘程序后重试。" /SD IDOK
+  Abort "Recorder is still running. No application files were changed."
+done:
+!macroend
+
 Function StopRunningApp
-  Call IsTrayRunning
-  Pop $0
-  StrCmp "$0" "1" 0 forceStop
-  IfFileExists "$INSTDIR\BiliRecord2K.exe" 0 forceStop
-  DetailPrint "Requesting a graceful ${APP_NAME} shutdown (up to 125 seconds)..."
-  nsExec::ExecToLog /TIMEOUT=125000 '"$INSTDIR\BiliRecord2K.exe" --request-shutdown'
-  Pop $0
-  StrCmp "$0" "timeout" 0 forceStop
-  DetailPrint "Graceful shutdown timed out; continuing with the bounded fallback."
-forceStop:
-  DetailPrint "Stopping any remaining ${APP_NAME} processes..."
-  nsExec::ExecToLog /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /IM BiliRecord2K.exe /T /F'
-  Pop $0
-  nsExec::ExecToLog /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /IM BiliRecord2K.Service.exe /T /F'
-  Pop $0
-  Sleep 1200
+  !insertmacro StopTarget ""
 FunctionEnd
 
 Section "Install"
@@ -206,20 +210,5 @@ Function un.onInit
 FunctionEnd
 
 Function un.StopRunningApp
-  Call un.IsTrayRunning
-  Pop $0
-  StrCmp "$0" "1" 0 forceStop
-  IfFileExists "$INSTDIR\BiliRecord2K.exe" 0 forceStop
-  DetailPrint "Requesting a graceful ${APP_NAME} shutdown (up to 125 seconds)..."
-  nsExec::ExecToLog /TIMEOUT=125000 '"$INSTDIR\BiliRecord2K.exe" --request-shutdown'
-  Pop $0
-  StrCmp "$0" "timeout" 0 forceStop
-  DetailPrint "Graceful shutdown timed out; continuing with the bounded fallback."
-forceStop:
-  DetailPrint "Stopping any remaining ${APP_NAME} processes..."
-  nsExec::ExecToLog /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /IM BiliRecord2K.exe /T /F'
-  Pop $0
-  nsExec::ExecToLog /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /IM BiliRecord2K.Service.exe /T /F'
-  Pop $0
-  Sleep 1200
+  !insertmacro StopTarget "un."
 FunctionEnd

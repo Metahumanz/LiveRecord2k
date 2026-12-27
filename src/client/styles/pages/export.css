@@ -212,7 +212,12 @@
 }
 
 .export-actions {
-  margin-top: 16px;
+  margin: 16px 0 8px;
+}
+
+.export-panel .clip-encoding-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr));
+  gap: 0 10px;
 }
 
 .danmaku-style-editor {
@@ -499,6 +504,8 @@
 .clip-preview-error {
   position: absolute;
   inset: 0;
+  z-index: 3;
+  overflow: auto;
   display: grid;
   place-items: center;
   align-content: center;
@@ -1028,7 +1035,7 @@
 .danmaku-preview-toolbar {
   position: absolute;
   right: 8px;
-  bottom: 7px;
+  top: 7px;
   z-index: 5;
   display: flex;
   align-items: center;
@@ -1283,6 +1290,8 @@
 }
 
 .timeline-editor {
+  container-type: inline-size;
+  min-width: 0;
   display: grid;
   gap: 12px;
   margin-top: 14px;
@@ -1422,13 +1431,20 @@
   cursor: default;
 }
 
+.cut-marker:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
 .cut-time-row {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: 1.2fr 1fr 1.2fr;
   gap: 8px;
 }
 
 .cut-time-row label {
+  min-width: 0;
   display: grid;
   gap: 6px;
   color: #aebfba;
@@ -1437,13 +1453,15 @@
 }
 
 .cut-time-row input {
+  min-width: 0;
   width: 100%;
   border: 1px solid rgba(255, 255, 255, 0.11);
   border-radius: 7px;
   outline: 0;
   background: #0d1418;
   color: #edf4f1;
-  padding: 9px 10px;
+  padding: 9px 7px;
+  font-size: 14px;
   font-family: "Cascadia Mono", Consolas, monospace;
 }
 
@@ -1493,5 +1511,72 @@
 
   .danmaku-style-editor-heading .wide-button {
     min-width: auto;
+  }
+}
+
+@container (max-width: 475px) {
+  .cut-time-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cut-time-row label:nth-child(2) {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+  }
+
+  .timeline-summary, .timeline-summary strong {
+    gap: 4px;
+    font-size: 12px;
+  }
+
+  .cut-time-row input {
+    font-size: 13px;
+    padding-inline: 6px;
+  }
+}
+
+@media (max-width: 510px) {
+  .clip-preview-error {
+    padding: 10px;
+    align-content: safe center;
+    font-size: 14px;
+  }
+
+  .clip-preview-progress {
+    max-height: calc(100% - 24px);
+    overflow-y: auto;
+  }
+}
+
+@container (max-width: 320px) {
+  .cut-time-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cut-time-row label,
+  .cut-time-row label:nth-child(2) {
+    grid-template-columns: 34px minmax(0, 1fr);
+    align-items: center;
+  }
+
+  .timeline-summary {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .timeline-summary span:first-child {
+    display: none;
+  }
+}
+
+@media (max-width: 375px) {
+  .export-actions,
+  .danmaku-style-editor-heading {
+    flex-direction: column;
+  }
+
+  .export-actions .wide-button {
+    min-height: 44px;
   }
 }

@@ -8,8 +8,8 @@ const fs = require('node:fs/promises');
 const INDEX_BLOCK_OBJECTS = 512;
 const fingerprint = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs];
 
-async function writeGraph(file, graph, lines = false) {
-  const stream = createWriteStream(file, { mode: 0o600 });
+async function writeGraph(file, graph, lines = false, mode = 0o600) {
+  const stream = createWriteStream(file, { mode });
   let failure;
   stream.on('error', error => { failure = error; });
   let batch = '';

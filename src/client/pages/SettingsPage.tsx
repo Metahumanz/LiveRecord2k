@@ -290,7 +290,8 @@ export function SettingsPage({
               onChange={(checked) => updateSetting({ autoBurnDanmaku: checked })}
             />
             <p className="field-help">
-              clean 视频、JSONL 弹幕文件和头像资源始终保留为原始源文件；烧录、封装和导出均不会自动删除它们。
+              烧录和导出后会保留原始视频、JSONL 弹幕文件和头像资源。
+              {state.platform === 'win32' && 'Windows 目前只自动处理不足 5 分钟的录像。较长的录像可在「剪辑导出」手动生成弹幕版。'}
             </p>
           </div>
 

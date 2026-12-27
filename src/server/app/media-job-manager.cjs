@@ -115,6 +115,9 @@ class MediaJobManager extends EventEmitter {
       startedAt: Date.now(),
       cancel: job.cancel
     };
+    // A cancellation handler can release a lease synchronously, re-entering
+    // schedule(). Charge the capture before that next scheduling decision.
+    this.external.set(id, externalJob);
     if (type === 'recording') {
       // External captures are not scheduled through acquire(), so account for
       // every already-running recording before allowing the next capture to
@@ -123,10 +126,10 @@ class MediaJobManager extends EventEmitter {
       // work is still asked to yield and the capture continues.
       this.preemptForRecording(externalJob);
     }
-    this.external.set(id, externalJob);
     this.schedule();
     this.emit('change');
     return () => {
+      if (this.external.get(id) !== externalJob) return;
       this.external.delete(id);
       this.schedule();
       this.emit('change');

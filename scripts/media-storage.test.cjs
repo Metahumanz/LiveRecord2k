@@ -6,6 +6,19 @@ const test = require('node:test');
 const { assertDiskSpace, selectSceneMediaWorkspace, selectMergeMediaWorkspace, atomicReplaceFile, planLocalSceneChunk } = require('../src/server/recording/media-safety.cjs');
 const GiB = 1024 ** 3;
 
+test('a dotted directory is checked on its own volume and a new extensionless file on its parent', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-path-kind-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const mount = path.join(root, 'recordings.2026');
+  await fs.mkdir(mount);
+  t.mock.method(fs, 'statfs', async dir => ({
+    bavail: dir === mount ? GiB : 50 * GiB, bsize: 1, blocks: 100 * GiB
+  }));
+  for (const target of [mount, path.join(mount, 'capture')]) {
+    await assert.rejects(assertDiskSpace(target), { code: 'BR2K_DISK_SPACE_INSUFFICIENT', targetPath: mount });
+  }
+});
+
 test('concurrent publications to one sidecar are serialized and failures do not poison later writes', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-publish-race-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

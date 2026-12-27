@@ -16,6 +16,9 @@ AUTO_UPDATE_WAS_SUPPLIED=0
 [ "${BILI_RECORD_AUTO_UPDATE+x}" = x ] && AUTO_UPDATE_WAS_SUPPLIED=1
 SETTINGS_PATH=/var/lib/bili-record-2k/BiliRecord2K/settings.json
 HAS_EXISTING_SETTINGS=0
+if [ ! -e "$SETTINGS_PATH" ] && [ ! -L "$SETTINGS_PATH" ] && [ -f "$SETTINGS_PATH.backup" ]; then
+  SETTINGS_PATH="$SETTINGS_PATH.backup"
+fi
 [ -f "$SETTINGS_PATH" ] && HAS_EXISTING_SETTINGS=1
 SERVER_HOST=${BILI_RECORD_HOST:-127.0.0.1}
 SERVER_PORT=${BILI_RECORD_PORT:-3263}
@@ -194,6 +197,7 @@ fi
 # the caller explicitly supplies BILI_RECORD_AUTH_PASSWORD.
 inherit_existing_settings() {
   [ "$HAS_EXISTING_SETTINGS" -eq 1 ] || return 0
+  [ ! -L "$SETTINGS_PATH" ] || fail '已有配置文件是符号链接，无法安全继承。'
   jq -e '(.settings // {}) | type == "object"' "$SETTINGS_PATH" >/dev/null 2>&1 || \
     fail '已有 settings.json 无法解析，拒绝用默认安装参数覆盖它。'
   if [ "$HOST_WAS_SUPPLIED" -eq 0 ]; then

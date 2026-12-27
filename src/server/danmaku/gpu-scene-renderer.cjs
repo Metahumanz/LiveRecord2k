@@ -8,7 +8,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { createSceneRenderPlan } = require('./scene-renderer.cjs');
+const { createSceneRenderPlan, textVariants } = require('./scene-renderer.cjs');
 
 const GPU_SCENE_PROTOCOL = 'bili-record2k.gpu-scene-render/v1';
 const GPU_SCENE_BACKENDS = new Set(['cuda-gstreamer', 'vulkan-gstreamer', 'gl-gstreamer']);
@@ -52,6 +52,17 @@ function createGpuSceneRenderRequest(scene, options = {}) {
     target: 'jetson',
     duration: options.duration,
     fps: options.fps
+  });
+  // A native texture is immutable. A changing aggregate (e.g. gift count)
+  // needs a separate texture for each interval, sharing the original motion.
+  plan.objects = plan.objects.flatMap(object => {
+    if (object.type !== 'Text' || !object.props?.textKeyframes?.length) return [object];
+    return textVariants(object).map((variant, index) => {
+      const props = { ...variant.props };
+      delete props.textKeyframes;
+      if (props.text !== object.props.text) delete props.assText;
+      return { ...variant, id: object.id + '-text-' + index, props };
+    });
   });
   const width = Math.max(2, Math.floor(finite(options.width, plan.canvas.width) / 2) * 2);
   const height = Math.max(2, Math.floor(finite(options.height, plan.canvas.height) / 2) * 2);

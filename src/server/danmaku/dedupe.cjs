@@ -124,6 +124,8 @@ class SessionEventDeduper {
     this.stableIdTtlMs = Math.max(this.defaultTtlMs, Number(options.stableIdTtlMs || STABLE_ID_TTL_MS));
     this.maxEntries = Math.max(100, Number(options.maxEntries || DEFAULT_MAX_ENTRIES));
     this.entries = new Map();
+    this.nextExpiry = Infinity;
+    this.oldest = null;
   }
 
   checkAndRemember(event, command, now = Date.now()) {
@@ -133,23 +135,35 @@ class SessionEventDeduper {
     const duplicate = keys.some(({ key }) => Number(this.entries.get(key) || 0) > now);
     if (duplicate) return { duplicate: true, keys: keys.map(({ key }) => key) };
     for (const item of keys) {
-      this.entries.set(item.key, now + (item.stable ? this.stableIdTtlMs : this.defaultTtlMs));
+      const expiresAt = now + (item.stable ? this.stableIdTtlMs : this.defaultTtlMs);
+      this.entries.set(item.key, expiresAt);
+      this.nextExpiry = Math.min(this.nextExpiry, expiresAt);
     }
     this.trim();
     return { duplicate: false, keys: keys.map(({ key }) => key) };
   }
 
   prune(now = Date.now()) {
+    // Most entries live for hours. During a burst, only scan once a key
+    // could actually have expired. A capacity eviction may cause one early
+    // sweep, never a late expiry.
+    if (now < this.nextExpiry) return;
+    this.nextExpiry = Infinity;
     for (const [key, expiresAt] of this.entries) {
-      if (Number(expiresAt) <= now) this.entries.delete(key);
+      if (expiresAt <= now) this.entries.delete(key);
+      else this.nextExpiry = Math.min(this.nextExpiry, expiresAt);
     }
+    this.oldest = null;
   }
 
   trim() {
     while (this.entries.size > this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (!oldestKey) break;
-      this.entries.delete(oldestKey);
+      // A Map iterator follows insertions and skips deleted keys. Reusing
+      // it avoids rescanning all the deleted slots from the start on V8.
+      this.oldest ??= this.entries.keys();
+      const entry = this.oldest.next();
+      if (entry.done) this.oldest = null;
+      else this.entries.delete(entry.value);
     }
   }
 }

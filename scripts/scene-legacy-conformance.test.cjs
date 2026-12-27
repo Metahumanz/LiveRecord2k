@@ -56,7 +56,7 @@ async function renderRaw(command, args, target) {
 
 test('CPU Scene Graph stays visually conformant with the v0.6.7 ASS oracle', async (t) => {
   if (!ffmpegPath) return t.skip('没有可执行的 FFmpeg 基准渲染器');
-  const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-legacy-scene-'));
+  const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "br2k-主播 O'Brien, [Scene]-"));
   try {
     for (const preset of PRESETS) {
       const assPath = path.join(temporaryDirectory, preset + '.ass');
