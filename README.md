@@ -447,6 +447,8 @@ npm run test:all
 - `test:hardware`：真实 GPU/Jetson 硬件专项；普通 CI 不要求真实硬件。
 - `test:all`：开发者主动执行的完整合集。
 
+Windows 回归和媒体 smoke 测试固定使用 FFmpeg 6.1.1。默认读取 `release/webui/bin/ffmpeg.exe`，尚未构建时读取 `npm ci` 安装的 `ffmpeg-static`。可用 `FFMPEG_BIN` 指定同版本的文件路径。版本不符或二进制不可用时，测试会报出来源和路径后退出。
+
 Linux 构建必须在 Linux x64/arm64 构建机运行：
 
 ```bash
