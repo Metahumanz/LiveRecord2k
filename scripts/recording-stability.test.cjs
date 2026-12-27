@@ -6,7 +6,7 @@ const test = require('node:test');
 const zlib = require('node:zlib');
 
 const { DanmakuClient, decodeDanmakuPacket, unpackDanmakuPackets } = require('../src/server/danmaku/client.cjs');
-const { SessionEventDeduper } = require('../src/server/danmaku/dedupe.cjs');
+const { SessionEventDeduper, makeEventDedupeKeys } = require('../src/server/danmaku/dedupe.cjs');
 const {
   normalizeDanmakuEvent,
   classifyDanmakuEventIgnore,
@@ -377,6 +377,43 @@ test('nested compressed danmaku batches are accumulated without variadic stack e
 
   assert.equal(decoded.length, 20_000);
   assert.match(decoded.at(-1), /"index":19999/);
+});
+
+test('deduplication matches mixed TTL and FIFO eviction semantics across repeated capacity rollovers', () => {
+  const deduper = new SessionEventDeduper({ defaultTtlMs: 1000, stableIdTtlMs: 9000, maxEntries: 100 });
+  const expected = new Map();
+  const start = 1_786_432_100_000;
+  for (let i = 0; i < 4000; i++) {
+    const now = start + i * 17 - (i % 31 === 0 ? 90 : 0);
+    const event = i % 3 ? { type: 'danmaku', sourceId: String(i % 41) } :
+      { type: 'gift', giftId: i % 53 + 1, uid: 42, sourceTimestamp: start, count: 1 };
+    const keys = makeEventDedupeKeys(event, {});
+    for (const [key, expires] of expected) if (expires <= now) expected.delete(key);
+    const duplicate = keys.some(item => expected.has(item.key));
+    if (!duplicate) {
+      for (const { key, stable } of keys) expected.set(key, now + (stable ? 9000 : 1000));
+      while (expected.size > 100) expected.delete(expected.keys().next().value);
+    }
+    assert.equal(deduper.checkAndRemember(event, {}, now).duplicate, duplicate, String(i));
+    if (i % 97 === 0) assert.deepEqual([...deduper.entries], [...expected]);
+  }
+  deduper.prune(start + 100000);
+  assert.equal(deduper.entries.size, 0);
+});
+
+test('large compressed batches let I/O run between groups and retain original order and packet time', async () => {
+  const numbers = [];
+  let yieldedAt = 0;
+  const client = new DanmakuClient({ nowMono: () => 123, onCommand: (command, metadata) => {
+    numbers.push([command.i, metadata.receivedMono]);
+    if (command.i === 0) setImmediate(() => { yieldedAt = numbers.length; });
+  } });
+  const packets = Array.from({ length: 2000 }, (_, i) => makePacket(5, JSON.stringify({ i })));
+  client.enqueueRawPacket(makeCompressedPacket(Buffer.concat(packets)));
+  client.close('test');
+  await client.drain();
+  assert.ok(yieldedAt > 0 && yieldedAt < packets.length);
+  assert.deepEqual(numbers, packets.map((_item, i) => [i, 123]));
 });
 
 test('oversized or excessively nested danmaku packets fail with a bounded decode error', async () => {
@@ -824,4 +861,58 @@ test('crash recovery finalizes an interrupted recording segment and retains the 
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test('production null timestamps and split progress lines do not shift danmaku or trigger a false rotation', () => {
+  const service = new LiveRecordService();
+  const room = { id: 't' };
+  const session = {
+    roomId: room.id, state: 'recording', firstMediaOutTimeSec: null, lastMediaOutTimeSec: 0,
+    lastMediaProgressMono: 0, finished: false, stopping: false
+  };
+  service.processRecordingMediaProgress(room, session, 42.5, 1000);
+  assert.equal(session.firstMediaOutTimeSec, 42.5);
+  service.processRecordingMediaProgress(room, session, 43.5, 2000);
+  assert.equal(service.getSessionMediaDurationSec(session), 1);
+  assert.equal(service.resolveSessionVideoTime(session, 2250), 1.25);
+  service.consumeRecordingOutput(room, session, 'frame=20\r\nout_time_us=44');
+  assert.equal(session.lastMediaOutTimeSec, 43.5);
+  service.consumeRecordingOutput(room, session, '500000\nout_time_ms=44500000\n');
+  assert.equal(service.getSessionMediaDurationSec(session), 2);
+  assert.equal(session.rotating, undefined);
+});
+
+test('a slow decoder pauses and resumes the socket in order and drains already received packets on close', async () => {
+  const gate = Promise.withResolvers();
+  const messages = [];
+  const calls = [];
+  const client = new DanmakuClient({
+    roomId: 1,
+    decodePacket: async packet => { await gate.promise; return [packet.body.toString()]; },
+    onCommand: message => messages.push(message.index)
+  });
+  client.ws = { readyState: 1, pause: () => calls.push('pause'), resume: () => calls.push('resume'), close: () => calls.push('close') };
+  for (let index = 0; index < 300; index++) client.enqueueRawPacket(makePacket(5, JSON.stringify({ index })));
+  assert.deepEqual(calls, ['pause']);
+  gate.resolve();
+  await client.drain();
+  assert.deepEqual(calls, ['pause', 'resume']);
+  assert.equal(client.queuedBytes, 0);
+  client.enqueueRawPacket(makePacket(5, '{"index":300}'));
+  client.close();
+  client.enqueueRawPacket(makePacket(5, '{"index":301}'));
+  await client.drain();
+  assert.deepEqual(messages, Array.from({ length: 301 }, (_, i) => i));
+  assert.equal(client.queuedPackets, 0);
+});
+
+test('preemption charges a new recording before a synchronous cancellation can release another CPU job', async () => {
+  const manager = new MediaJobManager();
+  const first = await manager.acquire({ id: 'first', resource: 'cpu', cancel: () => first.release() });
+  const waiting = manager.acquire({ id: 'next', resource: 'cpu' });
+  const release = manager.registerExternal({ id: 'capture', type: 'recording' });
+  assert.equal(manager.snapshot().find(row => row.id === 'next').status, 'queued');
+  release();
+  (await waiting).release();
+  assert.equal(manager.hasActive(), false);
 });

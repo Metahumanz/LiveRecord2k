@@ -47,6 +47,23 @@ const {
   sceneCacheRecord
 } = require('../src/server/danmaku/scene-graph.cjs');
 const { compileSceneToAss, createSceneAssTracks } = require('../src/server/danmaku/scene-ass.cjs');
+
+test('streamed ASS is byte-identical to the compiler and rounded times carry into the next minute or hour', async t => {
+  const { writeSceneAssFile, assTime } = require('../src/server/danmaku/scene-ass.cjs');
+  assert.equal(assTime(59.9991), '0:01:00.00');
+  assert.equal(assTime(3599.9999), '1:00:00.00');
+  assert.equal(assTime(3601.234), '1:00:01.23');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-scene-ass-stream-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const target = path.join(directory, 'text.ass');
+  const graph = buildSceneGraph(Array.from({ length: 85 }, (_, i) => ({
+    type: 'danmaku', uid: i + 1, time: i * 0.33, text: '弹幕😀 ' + i, user: '用户' + i
+  })), { stylePreset: 'h5-card', videoInfo: { width: 1280, height: 720 } });
+  const { ass, ...summary } = compileSceneToAss(graph);
+  assert.ok(ass.length > 256 * 1024);
+  assert.deepEqual(await writeSceneAssFile(target, graph), summary);
+  assert.equal(await fs.readFile(target, 'utf8'), ass);
+});
 const { createSceneFilterScript, createSceneRenderPlan, evaluateRenderPlan, writeSceneFilterScript } = require('../src/server/danmaku/scene-renderer.cjs');
 const { createBurnArgs, createSceneAssRemuxArgs } = require('../src/server/recording/ffmpeg.cjs');
 const { LiveRecordService, getBurnTimelineAlignment } = require('../src/server/app/service.cjs');

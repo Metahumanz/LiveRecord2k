@@ -1,6 +1,7 @@
 'use strict';
 
 const fsp = require('node:fs/promises');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 
 const CURRENT_STORE_SCHEMA_VERSION = 2;
@@ -31,7 +32,16 @@ function migrateStore(input) {
 }
 
 async function readJson(pathname) {
-  return JSON.parse(await fsp.readFile(pathname, 'utf8'));
+  const value = JSON.parse(await fsp.readFile(pathname, 'utf8'));
+  // A syntactically valid scalar or a damaged room list must not become an
+  // empty installation on the next automatic save. Older stores may omit keys.
+  const isObject = (item) => item && typeof item === 'object' && !Array.isArray(item);
+  if (!isObject(value) || ('settings' in value && !isObject(value.settings)) ||
+      ('rooms' in value && (!Array.isArray(value.rooms) || !value.rooms.every(isObject))) ||
+      ('recordings' in value && !Array.isArray(value.recordings))) {
+    throw new Error('配置文件结构无效。');
+  }
+  return value;
 }
 
 async function loadAtomicStore(storePath) {
@@ -39,10 +49,13 @@ async function loadAtomicStore(storePath) {
   try {
     return { store: migrateStore(await readJson(storePath)), recoveredFromBackup: false };
   } catch (primaryError) {
-    if (primaryError.code === 'ENOENT') return { store: migrateStore({}), recoveredFromBackup: false };
     try {
       return { store: migrateStore(await readJson(backupPath)), recoveredFromBackup: true, primaryError };
-    } catch {
+    } catch (backupError) {
+      if (primaryError.code === 'ENOENT') {
+        if (backupError.code === 'ENOENT') return { store: migrateStore({}), recoveredFromBackup: false };
+        throw backupError;
+      }
       throw primaryError;
     }
   }
@@ -54,7 +67,6 @@ class AtomicJsonStore {
     this.backupPath = `${storePath}.backup`;
     this.mode = options.mode ?? 0o600;
     this.writeChain = Promise.resolve();
-    this.sequence = 0;
     this.preserveBackupOnNextWrite = false;
   }
 
@@ -77,7 +89,8 @@ class AtomicJsonStore {
 
   async writeSnapshot(snapshot) {
     await fsp.mkdir(path.dirname(this.storePath), { recursive: true, mode: 0o700 });
-    const temporary = `${this.storePath}.${process.pid}.${++this.sequence}.tmp`;
+    const temporary = `${this.storePath}.${process.pid}.${randomUUID()}.tmp`;
+    const backupTemporary = `${temporary}.backup`;
     let handle;
     try {
       handle = await fsp.open(temporary, 'wx', this.mode);
@@ -86,10 +99,16 @@ class AtomicJsonStore {
       await handle.close();
       handle = null;
       if (!this.preserveBackupOnNextWrite) {
-        await fsp.copyFile(this.storePath, this.backupPath).catch((error) => {
-          if (error.code !== 'ENOENT') throw error;
-        });
-        await fsp.chmod(this.backupPath, this.mode).catch(() => {});
+        // Keep the previous backup intact if copying fails part-way through.
+        const copied = await fsp.copyFile(this.storePath, backupTemporary, fsp.constants.COPYFILE_EXCL)
+          .then(() => true, (error) => {
+            if (error.code === 'ENOENT') return false;
+            throw error;
+          });
+        if (copied) {
+          await fsp.chmod(backupTemporary, this.mode);
+          await fsp.rename(backupTemporary, this.backupPath);
+        }
       }
       await fsp.rename(temporary, this.storePath);
       await fsp.chmod(this.storePath, this.mode);
@@ -97,6 +116,7 @@ class AtomicJsonStore {
     } finally {
       await handle?.close().catch(() => {});
       await fsp.rm(temporary, { force: true }).catch(() => {});
+      await fsp.rm(backupTemporary, { force: true }).catch(() => {});
     }
   }
 }

@@ -3,6 +3,9 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { discoverExportedClips } = require('../recording/exported-clips.cjs');
+const { ExportPreviewService } = require('./export-preview.cjs');
+const { LivePreview } = require('./live-preview.cjs');
+const { reserveCaptureName } = require('../recording/capture-paths.cjs');
 const { canReuseMergeSegment, canScaleMergeOnGpu, canNormalizeNativeNvmm, createJetsonNvdecCanonicalInputArgs } = require('../recording/merge-normalization.cjs');
 const { probeMergeStreamHeaders } = require('../recording/merge-stream-headers.cjs');
 const { planResolutionMergeGroups } = require('../recording/merge-resolution-groups.cjs');
@@ -34,6 +37,7 @@ const {
 const {
   createCudaSceneConformanceUnavailable,
   canUseCudaSceneProduction,
+  DESKTOP_CUDA_REPORT_MAX_AGE_MS,
   canUseDesktopCudaSceneProduction
 } = require('../danmaku/gpu-scene-conformance.cjs');
 const {
@@ -74,7 +78,6 @@ const {
   buildSceneGraph,
   writeSceneGraph,
   clipSceneGraph,
-  compileSceneToAss,
   writeSceneFilterScript,
   createSceneAssRemuxArgs,
   SCENE_STYLE_PRESETS,
@@ -91,11 +94,11 @@ const {
   createAvatarOverlayFilterScript,
   createAvatarOverlayChunkFilterScript,
   clipAvatarOverlayEntries,
-  createPreviewHlsArgs,
   runFfmpegToGstreamerJob,
   runJetsonNativeDecodeSceneEncodeJob,
   runJetsonNativeDecodeCudaSceneJob,
   createClipCopyArgs,
+  createAccurateClipArgs,
   createConcatCopyArgs,
   createMergeKeyframeHeaderArgs,
   estimateMp4IndexReserveBytes,
@@ -124,15 +127,6 @@ const {
   sanitizeFilename,
   sanitizeHeaderValue,
   createImageProxyHeaders,
-  createPreviewProxyHeaders,
-  createPreviewProxyPath,
-  encodePreviewUrl,
-  decodePreviewUrl,
-  isPreviewPlaylist,
-  rewriteHlsManifest,
-  rewriteHlsManifestLine,
-  resolveHlsResourceUrl,
-  previewMimeType,
   isBilibiliHost,
   getCookieValue,
   createBiliError,
@@ -199,7 +193,6 @@ const {
   formatDurationSeconds,
   streamScore,
   displayCodecName,
-  escapeFilterPath,
   compactLogLine,
   parseFfmpegVideoInfo,
   buildActualQualityWarning,
@@ -224,11 +217,14 @@ const {
   killChildDirectly,
   getFileSize,
   isRecordingFileLikelyPlayable,
+  hasUsableVideoPayload,
   hasReachedSegmentLimit,
   cloneRecordingState,
   isCurrentRecordingSession,
   formatBytes,
   discoverRecordingFiles,
+  readRecordingCandidate,
+  readRecordingMetadata,
   inferRecordingIdentity,
   parseRecordingStartedAtFromName,
   countDanmakuLines,
@@ -265,12 +261,15 @@ const {
   validateRemoteUrl,
   redactSensitive
 } = require('../shared/security.cjs');
-const { atomicReplaceFile, assertDiskSpace, selectSceneMediaWorkspace, selectMergeMediaWorkspace, planLocalSceneChunk } = require('../recording/media-safety.cjs');
-const { deleteManualMergeSources, snapshotManualMergeArtifacts } = require('../recording/manual-merge-cleanup.cjs');
+const {
+  atomicReplaceFile, publishMediaFiles, mediaPathKey, assertDiskSpace, temporaryMediaPath, writeJsonSidecar,
+  mediaSourceSnapshot, verifyMediaSource, selectSceneMediaWorkspace, selectMergeMediaWorkspace, planLocalSceneChunk
+} = require('../recording/media-safety.cjs');
+const { deleteManualMergeSources, snapshotManualMergeArtifacts, snapshotArtifacts, removeCheckedArtifact } = require('../recording/manual-merge-cleanup.cjs');
 const { createMediaLogAggregator } = require('../shared/media-log-aggregator.cjs');
 const { estimateSceneScratchBytes } = require('../recording/scene-resources.cjs');
 const { runBounded } = require('../shared/bounded-work.cjs');
-const { buildSceneGraphJob } = require('../danmaku/scene-build-job.cjs');
+const { buildSceneGraphJob, buildSceneTracksJob } = require('../danmaku/scene-build-job.cjs');
 const { getJetsonGstreamerBitrate } = require('../recording/ffmpeg.cjs');
 const { BufferedJsonlWriter } = require('../recording/jsonl-writer.cjs');
 const { runJetsonEndToEndSelfTest: runJetsonBurnEndToEndSelfTest, resolveFfprobePath } = require('../recording/jetson-self-test.cjs');
@@ -349,7 +348,6 @@ const STORE_FILE = 'settings.json';
 const RECORDING_LIBRARY_LIMIT = 160;
 const DEFAULT_PORT = 3263;
 const STREAM_QN_PROBES = [25000, 20000, 15000, 10000, 400, 250, 150];
-const MIN_PLAYABLE_BYTES = 128 * 1024;
 const NO_MEDIA_TIMEOUT_MS = 70 * 1000;
 const MEDIA_STALL_CHECK_MS = 20 * 1000;
 const MIN_MEDIA_GROWTH_BYTES = 32 * 1024;
@@ -360,7 +358,8 @@ const WBI_MIXIN_KEY_TABLE = [
   6, 63, 57, 62, 11, 36, 20, 34, 44, 52
 ];
 const DEFAULT_HOST = '127.0.0.1';
-const PROD_MODE = process.argv.includes('--prod');
+const SERVER_BUNDLE = path.basename(__filename) === 'server.bundle.cjs';
+const PROD_MODE = process.argv.includes('--prod') || SERVER_BUNDLE || isSingleExecutableRuntime();
 const DEV_MODE = process.argv.includes('--dev') || !PROD_MODE;
 const OPEN_BROWSER = !process.argv.includes('--no-open') && process.env.BILI_RECORD_NO_OPEN !== '1';
 const DEV_PLATFORM_OVERRIDE = DEV_MODE ? String(process.env.BILI_RECORD_DEV_PLATFORM || '').trim().toLowerCase() : '';
@@ -368,6 +367,8 @@ const UI_PLATFORM = ['win32', 'linux', 'darwin'].includes(DEV_PLATFORM_OVERRIDE)
   ? DEV_PLATFORM_OVERRIDE
   : process.platform;
 const APP_ROOT = getAppRoot();
+const SERVER_ENTRY = String(process.env.BILI_RECORD_SERVER_ENTRY || '').trim() ||
+  (SERVER_BUNDLE ? __filename : path.join(APP_ROOT, 'src', 'server', 'index.cjs'));
 const DIST_ROOT = path.join(APP_ROOT, 'dist');
 const APP_VERSION = getAppVersion();
 const DEFAULT_UPDATE_MANIFEST_URL =
@@ -403,11 +404,11 @@ const AVATAR_CHUNK_SEEK_PREROLL_SECONDS = 2;
 const MAX_AVATAR_OVERLAY_CONCURRENCY = 3;
 const RECORDED_AVATAR_MANIFEST_SCHEMA_VERSION = 1;
 const RECORDED_AVATAR_CAPTURE_CONCURRENCY = 3;
+const RECORDED_AVATAR_MAX_PENDING = 1024;
+const RECORDED_AVATAR_MANIFEST_INTERVAL_MS = 1000;
 const RECORDED_AVATAR_FLUSH_TIMEOUT_MS = 12 * 1000;
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
 const SEGMENT_ROTATION_GRACE_MS = 10 * 1000;
-const PREVIEW_SESSION_TTL_MS = 10 * 60 * 1000;
-const MAX_PREVIEW_PLAYLIST_BYTES = 2 * 1024 * 1024;
 const QUALITY_UPGRADE_CHECK_MS = 90 * 1000;
 const QUALITY_UPGRADE_CONFIRMATIONS = 2;
 const QUALITY_SWITCH_COOLDOWN_MS = 3 * 60 * 1000;
@@ -507,7 +508,7 @@ const RECORDING_MEDIA_FILE_PATTERN =
 const EXPORT_PREVIEW_EXTENSIONS = new Set(['.m3u8', '.ts']);
 const CACHE_STATE_FILE = 'cache-state.json';
 const CACHE_STATE_SCHEMA_VERSION = 1;
-const PREVIEW_CACHE_VERSION = 'v1';
+const PREVIEW_CACHE_VERSION = 'v2';
 // Ownership and mode bits on network and FUSE filesystems are often a view
 // synthesized by their mount driver.  A successful chmod(2) is not a useful
 // signal there (and CIFS commonly rejects it altogether), so those mounts use
@@ -768,28 +769,8 @@ function deriveCapturePath(cleanPath) {
   return base ? path.join(parsed.dir, `${base}.recording.mkv`) : '';
 }
 
-async function getCleanupPreviewSize(filePath, stat, depth = 0) {
-  if (!stat?.isDirectory()) {
-    return Math.max(0, Number(stat?.size || 0));
-  }
-  if (depth >= 12) {
-    return 0;
-  }
-  const entries = await fsp.readdir(filePath, { withFileTypes: true }).catch(() => []);
-  let totalBytes = 0;
-  for (const entry of entries) {
-    const childPath = path.join(filePath, entry.name);
-    const childStat = await fsp.lstat(childPath).catch(() => null);
-    if (!childStat || childStat.isSymbolicLink()) continue;
-    if (childStat.isFile() || childStat.isDirectory()) {
-      totalBytes += await getCleanupPreviewSize(childPath, childStat, depth + 1);
-    }
-  }
-  return totalBytes;
-}
-
-function getCleanupArtifactType(filePath, stat) {
-  if (stat?.isDirectory()) return '关联目录';
+function getCleanupArtifactType(filePath, directory) {
+  if (directory) return '关联目录';
   const name = path.basename(String(filePath || '')).toLowerCase();
   if (/\.clean\.(?:mp4|mkv)$/i.test(name)) return '合并前视频分段';
   if (/\.metadata\.json$/i.test(name)) return '录像元数据';
@@ -1055,13 +1036,16 @@ function sourceArtifactStem(cleanPath) {
 function isGeneratedSegmentArtifactName(fileName, cleanPath) {
   const name = String(fileName || '');
   const stem = sourceArtifactStem(cleanPath);
-  if (!name || !stem || !name.toLowerCase().startsWith(stem.toLowerCase() + '.')) return false;
+  if (!name || !stem || !(process.platform === 'win32'
+    ? name.toLowerCase().startsWith(stem.toLowerCase() + '.')
+    : name.startsWith(stem + '.'))) return false;
   const suffix = name.slice(stem.length + 1).toLowerCase();
   return (
-    /^clean\.(?:mp4|mkv)(?:\.metadata\.json(?:\.[^.]+)*)?$/.test(suffix) ||
-    /^clean\.(?:finalizing|tmp|recovered\.tmp)\.(?:mp4|mkv)(?:\.[^.]+)*$/.test(suffix) ||
-    /^(?:recording\.mkv|finalizing\.(?:mp4|mkv))(?:\.[^.]+)*$/.test(suffix) ||
-    /^danmaku(?:-only)?(?:\.[^.]+)*\.(?:jsonl|css|ass|mp4|mkv)(?:\.[^.]+)*$/.test(suffix)
+    /^clean\.(?:mp4|mkv)\.metadata\.json(?:\.\d+){1,2}\.tmp$/.test(suffix) ||
+    /^clean\.(?:finalizing|tmp|recovered\.tmp)\.(?:mp4|mkv)$/.test(suffix) ||
+    /^finalizing\.(?:mp4|mkv)$/.test(suffix) ||
+    /^danmaku(?:-only)?(?:\.(?:quarter|half|three-quarter|no-overlap|unlimited|full))?\.ass(?:(?:\.\d+){1,2}\.tmp)?$/.test(suffix) ||
+    /^danmaku(?:-only)?(?:\.tmp)?\.(?:mp4|mkv)$/.test(suffix)
   );
 }
 
@@ -1135,9 +1119,8 @@ class LiveRecordService {
     this.livePushMonitors = this.roomMonitor.livePushMonitors;
     this.roomTickLocks = this.roomMonitor.roomTickLocks;
     this.recordingSessions = new Map();
-    this.recordingStartLocks = new Set();
-    this.reconnectPendingRooms = new Set();
-    this.streamStartRetryRooms = new Set();
+    this.finalizingRecordings = new Set();
+    this.recordingStartLocks = new Map();
     this.streamStartRetryTimers = new Map();
     this.liveStreamHealth = new Map();
     this.liveDiagnostics = new Map();
@@ -1149,6 +1132,8 @@ class LiveRecordService {
     this.burnCancelRequests = new Set();
     this.pendingSegmentCleanups = new Map();
     this.maintenanceCleanupPlans = new Map();
+    this.manualCleanupSourcePaths = new Set();
+    this.subtitleTasks = new Map();
     this.mergeProcesses = new Map();
     this.mergeCancelRequests = new Set();
     this.mergeCancelledSelections = new Map();
@@ -1163,6 +1148,9 @@ class LiveRecordService {
     this.shutdownHandler = null;
     this.linuxCjkFontVerified = process.platform !== 'linux';
     this.previewSessions = new Map();
+    this.exportPreviewService = new ExportPreviewService(this, {
+      businessError, isFfmpegHardwareDecodeError, cacheVersion: PREVIEW_CACHE_VERSION
+    });
     this.exportPreviewProcess = null;
     this.exportPreviewProgress = null;
     this.exportPreview = null;
@@ -1176,6 +1164,8 @@ class LiveRecordService {
     this.activeExportQueueItem = null;
     this.cancelledExportQueueIds = new Set();
     this.recordings = [];
+    this.exportListing = null;
+    this.serverInstanceId = crypto.randomUUID();
     this.recordingScanPromise = null;
     this.notifications = [];
     this.diagnostics = { acceleration: null, lastExportFailure: null };
@@ -1220,6 +1210,10 @@ class LiveRecordService {
     };
     this.queuedUpdateTimer = null;
     this.autoUpdateTimer = null;
+    this.updateSourceRevision = 0;
+    this.updateCheckPromise = null;
+    this.updateDownloadPromise = null;
+    this.updateDownloadController = null;
     this.updateApplyPromise = null;
     this.managedLinuxUpdateRequestPromise = null;
     this.updateService = new UpdateService(this);
@@ -1250,6 +1244,7 @@ class LiveRecordService {
     };
     this.runtimeCapabilitiesPromise = null;
     this.desktopCudaConformancePromise = null;
+    this.desktopCudaConformanceTimer = null;
     this.settings = this.normalizeSettings(this.settings);
     this.statePublisher = new StatePublisher({
       getFullState: (options) => this.getState(options),
@@ -1265,18 +1260,34 @@ class LiveRecordService {
     return this.settingsService.createDefaultSettings();
   }
 
-  async init() {
+  async init({ deferBackground = false } = {}) {
     await this.loadStore();
     await this.loadLastExportDiagnostic();
     await this.bootstrapPersistentConfiguration();
     await this.loadLastUpdateStatus();
+    this.settings = this.normalizeSettings(this.settings);
+    if (!deferBackground) {
+      this.startBackgroundWork();
+      await this.previewCacheReady;
+    }
+  }
+
+  async initializePreviewCaches() {
     try {
       await this.prepareVersionedCaches();
     } catch (error) {
       this.log('warn', `自动清理旧版本缓存失败，不影响本次启动：${error.message}`);
       await fsp.mkdir(this.previewCacheDir, { recursive: true });
     }
-    this.settings = this.normalizeSettings(this.settings);
+    await this.exportPreviewService.recoverTemporaryCaches();
+  }
+
+  startBackgroundWork() {
+    if (this.backgroundStarted || this.draining) return;
+    this.backgroundStarted = true;
+    this.previewCacheReady = this.initializePreviewCaches().catch(error => {
+      this.log('warn', '兼容预览缓存初始化失败：' + error.message);
+    });
     for (const room of this.rooms.values()) {
       if (room.monitoring) {
         this.startMonitorTimer(room.id);
@@ -1298,6 +1309,7 @@ class LiveRecordService {
     // 仍可立刻展示，随后再在空闲时刷新整个库。
     this.startRuntimeCapabilitiesProbe().finally(() => {
       setImmediate(() => {
+        if (this.draining) return;
         this.initializeRecordingLibrary().catch((error) => {
           this.log('warn', `后台扫描录像库失败：${error.message}`);
           this.emitState();
@@ -1305,11 +1317,13 @@ class LiveRecordService {
       });
     });
     setImmediate(() => {
+      if (this.draining) return;
       this.recoverPersistedSegmentCleanups().catch((error) => {
         this.log('warn', `恢复 0.4.0 分段清理任务失败：${error.message}`);
       });
     });
     setImmediate(() => {
+      if (this.draining) return;
       this.recoverInterruptedRecordings().catch((error) => {
         this.log('warn', `恢复异常中断录像失败：${error.message}`);
       });
@@ -1341,11 +1355,9 @@ class LiveRecordService {
 
   async initializeRuntimeCapabilities() {
     const ffmpegSelection = await preferSceneGraphCapableFfmpeg(this.ffmpegPath);
-    if (ffmpegSelection.path !== this.ffmpegPath) {
-      this.ffmpegPath = ffmpegSelection.path;
-      this.log('warn', ffmpegSelection.fallbackReason);
-    }
-    const protocolProbe = await runFfmpegProbe(this.ffmpegPath, ['-hide_banner', '-protocols'], {
+    this.ffmpegPath = ffmpegSelection.path;
+    if (ffmpegSelection.fallbackReason) this.log('warn', ffmpegSelection.fallbackReason);
+    const protocolProbe = ffmpegSelection.protocolProbe || await runFfmpegProbe(this.ffmpegPath, ['-hide_banner', '-protocols'], {
       timeoutMs: 8000,
       maxOutputBytes: 64 * 1024
     });
@@ -1462,16 +1474,8 @@ class LiveRecordService {
     desktopCuda.environment = environment;
     desktopCuda.environmentFingerprint = environment.fingerprint;
     const report = await this.readCudaSceneConformanceReport();
-    this.applyDesktopCudaConformanceReport(report, { cached: false });
-    const admission = canUseDesktopCudaSceneProduction(
-      desktopCuda,
-      report,
-      { environmentFingerprint: environment.fingerprint }
-    );
-    if (admission.ok) {
-      this.applyDesktopCudaConformanceReport(report, { cached: true });
-      return;
-    }
+    const admission = this.applyDesktopCudaConformanceReport(report, { cached: true });
+    if (admission.ok) return;
     this.ensureDesktopCudaConformance().catch((error) => {
       this.log('warn', `桌面 CUDA Scene 视觉门禁失败：${error.message}`);
     });
@@ -1489,45 +1493,74 @@ class LiveRecordService {
     desktopCuda.fullSceneProduction = admission.ok;
     desktopCuda.conformanceCached = Boolean(options.cached && admission.ok);
     desktopCuda.conformanceReason = admission.reason || '';
-    if (admission.ok) desktopCuda.conformanceStatus = 'passed';
-    else if (!report?.executedAt) desktopCuda.conformanceStatus = 'pending';
+    if (admission.ok) {
+      desktopCuda.conformanceStatus = 'passed';
+      this.scheduleDesktopCudaConformance(Number(report.executedAt) + DESKTOP_CUDA_REPORT_MAX_AGE_MS - Date.now() + 1000);
+    } else if (!report?.executedAt) desktopCuda.conformanceStatus = 'pending';
     else if (report?.passed !== true) desktopCuda.conformanceStatus = 'failed';
     else desktopCuda.conformanceStatus = 'stale';
     return admission;
   }
 
+  scheduleDesktopCudaConformance(delayMs = 15000) {
+    clearTimeout(this.desktopCudaConformanceTimer);
+    if (this.draining) return;
+    this.desktopCudaConformanceTimer = setTimeout(() => {
+      this.desktopCudaConformanceTimer = null;
+      this.ensureDesktopCudaConformance().catch(error => this.log('warn', '桌面 CUDA 视觉自检失败：' + error.message));
+    }, Math.max(1000, delayMs));
+    this.desktopCudaConformanceTimer.unref?.();
+  }
+
   ensureDesktopCudaConformance() {
     if (this.desktopCudaConformancePromise) return this.desktopCudaConformancePromise;
     const desktopCuda = this.ffmpegCapabilities?.desktopCuda;
-    if (!desktopCuda?.available || desktopCuda.fullSceneProduction) return Promise.resolve(null);
+    if (this.draining || !desktopCuda?.available) return Promise.resolve(null);
+    if (desktopCuda.fullSceneProduction && canUseDesktopCudaSceneProduction(desktopCuda, desktopCuda.visualConformance).ok) {
+      return Promise.resolve(null);
+    }
+    desktopCuda.fullSceneProduction = false;
     this.desktopCudaConformancePromise = this.startDesktopCudaConformance()
+      .catch(error => {
+        desktopCuda.conformanceStatus = 'failed';
+        desktopCuda.conformanceReason = compactLogLine(error.message);
+        this.markSystemDirty();
+        throw error;
+      })
       .finally(() => { this.desktopCudaConformancePromise = null; });
     return this.desktopCudaConformancePromise;
   }
 
   async startDesktopCudaConformance() {
     const desktopCuda = this.ffmpegCapabilities?.desktopCuda;
-    if (!desktopCuda?.available) return null;
-    if (this.exportProgress || this.burnQueue.some((item) => ['queued', 'running'].includes(item.status))) {
+    if (this.draining || !desktopCuda?.available) return null;
+    const busy = () => this.draining || this.hasActiveJobs() || this.exportProgress?.status === 'running';
+    const defer = () => {
       desktopCuda.conformanceStatus = 'pending';
       desktopCuda.conformanceReason = '当前有媒体任务，桌面 CUDA 视觉门禁将在空闲时执行。';
+      this.scheduleDesktopCudaConformance();
+      this.markSystemDirty();
       return null;
-    }
+    };
+    if (busy()) return defer();
     desktopCuda.conformanceStatus = 'running';
     desktopCuda.conformanceCached = false;
-    this.emitState();
+    this.markSystemDirty();
     const report = await runDesktopCudaSceneConformance({
       ffmpegPath: this.ffmpegPath,
       environment: desktopCuda.environment,
-      environmentFingerprint: desktopCuda.environmentFingerprint
+      environmentFingerprint: desktopCuda.environmentFingerprint,
+      shouldYield: busy
     });
+    if (report.deferred) return defer();
+    if (this.draining || desktopCuda !== this.ffmpegCapabilities?.desktopCuda) return null;
     await fsp.mkdir(path.dirname(this.cudaSceneConformanceReportPath), { recursive: true });
     const temporaryPath = `${this.cudaSceneConformanceReportPath}.${process.pid}.${Date.now()}.tmp`;
     await fsp.writeFile(temporaryPath, JSON.stringify(report, null, 2), 'utf8');
     await fsp.rename(temporaryPath, this.cudaSceneConformanceReportPath);
     this.applyDesktopCudaConformanceReport(report, { cached: false });
     await this.refreshAccelerationDiagnostics();
-    this.emitState();
+    this.markSystemDirty();
     return report;
   }
 
@@ -1626,17 +1659,19 @@ class LiveRecordService {
         (store.segmentCleanups || []).filter((item) => item?.cleanupId).map((item) => [item.cleanupId, item])
       );
       if (result.recoveredFromBackup) {
-        this.log('warn', '主配置文件损坏，已从 settings.json.backup 恢复。');
+        this.log('warn', '主配置文件缺失或损坏，已从 settings.json.backup 恢复。');
         await this.saveStore();
       }
     } catch (error) {
-      if (error.code !== 'ENOENT') {
-        this.log('warn', `读取配置失败，将使用默认配置：${error.message}`);
-      }
+      // Bootstrapping defaults after a failed read would overwrite both files.
+      throw new Error(`无法加载或恢复配置，已停止启动以保留原文件。请检查 ${this.storePath} 及其 .backup 备份。`, { cause: error });
     }
   }
 
   async saveStore(options = {}) {
+    // A room or library change can arrive while the settings candidate is
+    // being written. Snapshot only after that commit succeeds or rolls back.
+    if (!options.settings && this.settingsService.pendingCommit) await this.settingsService.pendingCommit;
     const rooms = Array.from(this.rooms.values()).map((room) => ({
       id: room.id,
       realRoomId: room.realRoomId,
@@ -1895,6 +1930,18 @@ class LiveRecordService {
     // belongs exclusively to gst-launch.
     return ['h264_nvenc', 'h264_v4l2m2m', 'h264_qsv', 'h264_amf', 'h264_videotoolbox', 'libx264']
       .find((codec) => available.has(codec)) || '';
+  }
+
+  getCleanClipCodec(videoInfo) {
+    const available = new Set(this.getAvailableBurnCodecs());
+    const canUseVideoToolbox = Number(videoInfo?.bitDepth || 8) === 8 && !videoInfo?.hdr &&
+      !/(?:422|444)/.test(String(videoInfo?.pixelFormat || ''));
+    const h264 = ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_v4l2m2m',
+      ...(canUseVideoToolbox ? ['h264_videotoolbox'] : []), 'libx264'];
+    const hevc = ['hevc_nvenc', 'hevc_qsv', 'hevc_amf', 'hevc_v4l2m2m',
+      ...(canUseVideoToolbox ? ['hevc_videotoolbox'] : []), 'libx265'];
+    const order = isHevcCodec(videoInfo?.codec) ? [...hevc, ...h264] : [...h264, ...hevc];
+    return order.find(codec => available.has(codec)) || '';
   }
 
   getHardwareDecoder(videoInfo, encoderCodec = '') {
@@ -2221,6 +2268,7 @@ class LiveRecordService {
       resolutionMerge: recording.resolutionMerge || null,
       cleanupId: String(recording.cleanupId || ''),
       durationSec: Number(recording.durationSec || 0),
+      danmakuDurationSec: Number(recording.danmakuDurationSec || 0),
       fileSize: Number(recording.fileSize || 0),
       valid: recording.valid !== false,
       eventCount: Number(recording.eventCount || 0),
@@ -2250,10 +2298,10 @@ class LiveRecordService {
   // burn job.
   hydrateRecordingFromLibrary(recording) {
     if (!recording?.cleanPath) return recording;
-    const targetPath = path.resolve(recording.cleanPath).toLowerCase();
+    const targetPath = mediaPathKey(recording.cleanPath);
     const saved = this.recordings.find((candidate) => {
       try {
-        return candidate?.cleanPath && path.resolve(candidate.cleanPath).toLowerCase() === targetPath;
+        return candidate?.cleanPath && mediaPathKey(candidate.cleanPath) === targetPath;
       } catch {
         return false;
       }
@@ -2261,6 +2309,13 @@ class LiveRecordService {
     if (!saved) return recording;
     return {
       ...recording,
+      // Compact preview/export requests do not carry provenance, event
+      // counters or merge history. Preserve these when the subtitle action
+      // updates a recording's metadata and writes it back to the library.
+      ...saved,
+      cleanPath: recording.cleanPath,
+      danmakuPath: recording.danmakuPath || saved.danmakuPath,
+      cssPath: recording.cssPath || saved.cssPath,
       durationSec: Number(recording.durationSec || 0) > 0 ? recording.durationSec : Number(saved.durationSec || 0),
       fileSize: Number(recording.fileSize || 0) > 0 ? recording.fileSize : Number(saved.fileSize || 0),
       valid: saved.valid === false ? false : recording.valid,
@@ -2268,9 +2323,9 @@ class LiveRecordService {
       mergedFrom: saved.mergedFrom?.length ? saved.mergedFrom : recording.mergedFrom,
       resolutionMerge: saved.resolutionMerge || recording.resolutionMerge || null,
       videoInfo: recording.videoInfo || saved.videoInfo || null,
-      avatarManifestPath: recording.avatarManifestPath || saved.avatarManifestPath || '',
-      sceneCachePath: recording.sceneCachePath || saved.sceneCachePath || '',
-      scenePath: recording.scenePath || saved.scenePath || '',
+      avatarManifestPath: saved.avatarManifestPath || recording.avatarManifestPath || '',
+      sceneCachePath: saved.sceneCachePath || recording.sceneCachePath || '',
+      scenePath: saved.scenePath || recording.scenePath || '',
       sceneStatus: recording.sceneStatus || saved.sceneStatus || '',
       sceneEventCount: Number(recording.sceneEventCount || saved.sceneEventCount || 0),
       timingInfo: recording.timingInfo || saved.timingInfo || null,
@@ -2298,16 +2353,17 @@ class LiveRecordService {
     const needsTimeline = initialPts('firstVideoPts') === null || initialPts('firstAudioPts') === null;
     if (!needsTimeline) return recording;
     try {
-      const raw = await fsp.readFile(`${cleanPath}.metadata.json`, 'utf8');
-      const metadata = JSON.parse(raw);
-      if (!metadata || typeof metadata !== 'object') return recording;
+      const metadata = await readRecordingMetadata(cleanPath, await fsp.stat(cleanPath));
+      if (!metadata) return recording;
       return {
         ...recording,
         // Sidecar data belongs to this exact media file, so its packet-boundary
         // fields take precedence over an older in-memory library entry.
         timingInfo: { ...(recording.timingInfo || {}), ...(metadata.timingInfo || {}) },
-        timelineHealth: metadata.timelineHealth || metadata.timelineDetails || recording.timelineHealth || null,
-        timelineHealthStatus: metadata.timelineHealthStatus || recording.timelineHealthStatus || '',
+        timelineHealth: metadata.timelineDetails ||
+          (typeof metadata.timelineHealth === 'object' ? metadata.timelineHealth : null) || recording.timelineHealth || null,
+        timelineHealthStatus: metadata.timelineHealthStatus ||
+          (typeof metadata.timelineHealth === 'string' ? metadata.timelineHealth : '') || recording.timelineHealthStatus || '',
         streamMetadata: { ...(recording.streamMetadata || {}), ...(metadata.streamMetadata || {}) }
       };
     } catch {
@@ -2437,6 +2493,8 @@ class LiveRecordService {
   getState(options = {}) {
     const settings = this.getPublicSettings(options);
     return {
+      serverInstanceId: this.serverInstanceId,
+      stateRevision: this.statePublisher.revision,
       settings,
       rooms: Array.from(this.rooms.values()).map((room) => this.getPublicRoomState(room)),
       recordings: this.recordings,
@@ -2472,6 +2530,8 @@ class LiveRecordService {
 
   getPublicRoomState(room) {
     const session = this.recordingSessions.get(room.id);
+    const pendingBurn = this.burnQueue.find(item => item.roomId === room.id);
+    const burnProgress = this.isRoomBurning(room) ? room.burnProgress : pendingBurn?.progress || room.burnProgress;
     const activeRecording = session && !session.finished ? this.getCurrentRecordingStateFromSession(session) : null;
     const currentRecording = activeRecording || room.currentRecording;
     const recordingIntent = this.hasRecordingIntent(room);
@@ -2480,7 +2540,7 @@ class LiveRecordService {
       recording: Boolean(room.recording || activeRecording || recordingIntent),
       burning: this.isRoomBurning(room),
       currentRecording: currentRecording ? cloneRecordingState(currentRecording) : undefined,
-      burnProgress: room.burnProgress ? { ...room.burnProgress } : undefined,
+      burnProgress: burnProgress ? { ...burnProgress } : undefined,
       mergeProgress: room.mergeProgress ? { ...room.mergeProgress } : undefined,
       stream: room.stream ? { ...room.stream, url: '[hidden]' } : undefined
     };
@@ -2525,6 +2585,7 @@ class LiveRecordService {
 
   logoutAccess(token) {
     this.accessAuth.logout(token);
+    this.statePublisher.invalidateExpiredClients();
   }
 
   getCurrentRecordingStateFromSession(session) {
@@ -2588,9 +2649,7 @@ class LiveRecordService {
   hasRecordingIntent(room) {
     return Boolean(
       room?.id &&
-        (this.recordingStartLocks.has(room.id) ||
-          this.reconnectPendingRooms.has(room.id) ||
-          this.streamStartRetryRooms.has(room.id))
+        (this.recordingStartLocks.has(room.id) || this.streamStartRetryTimers.has(room.id))
     );
   }
 
@@ -2604,7 +2663,7 @@ class LiveRecordService {
     const addRecordingPaths = (recording) => {
       if (!recording) return;
       for (const candidate of [recording.cleanPath, recording.capturePath, recording.burnedPath]) {
-        if (candidate) paths.add(path.resolve(String(candidate)).toLowerCase());
+        if (candidate) paths.add(mediaPathKey(String(candidate)));
       }
     };
     addRecordingPaths(room?.currentRecording);
@@ -2618,7 +2677,7 @@ class LiveRecordService {
 
   isRoomRelatedMediaPath(room, candidate) {
     if (!candidate) return false;
-    return this.getRoomRelatedMediaPaths(room).has(path.resolve(String(candidate)).toLowerCase());
+    return this.getRoomRelatedMediaPaths(room).has(mediaPathKey(String(candidate)));
   }
 
   isRoomRelatedExportItem(room, item) {
@@ -2635,6 +2694,7 @@ class LiveRecordService {
   }
 
   isRoomRelatedPreview(room) {
+    if (this.isRoomRelatedMediaPath(room, this.exportPreviewService.pendingRequest?.sourcePath)) return true;
     if (!this.exportPreviewProgress || !['queued', 'running'].includes(this.exportPreviewProgress.status)) {
       return false;
     }
@@ -2656,7 +2716,7 @@ class LiveRecordService {
       this.exportQueue.some((item) => this.isRoomRelatedExportItem(room, item)) ||
       this.isRoomRelatedExportItem(room, this.activeExportQueueItem) ||
       (String(this.exportProgress?.roomId || '') === roomId && ['queued', 'running'].includes(this.exportProgress?.status));
-    if (this.isRoomRecording(room)) tasks.push('录制');
+    if (this.isRoomRecording(room) || [...this.finalizingRecordings].some(session => session.roomId === roomId)) tasks.push('录制');
     if (mergeActive) tasks.push('合并');
     if (this.isRoomBurning(room) || burnQueued) tasks.push('烧录');
     if (exportQueued) tasks.push('导出');
@@ -2668,13 +2728,14 @@ class LiveRecordService {
     const roomId = String(room.id);
     const cancelledItems = this.burnQueue.filter((item) => String(item?.roomId || '') === roomId);
     for (const item of cancelledItems) {
-      this.burnCancelRequests.add(roomId);
+      item.cancelled = true;
       this.mediaJobs.cancel(item.id);
     }
     if (cancelledItems.length) {
       this.burnQueue = this.burnQueue.filter((item) => String(item?.roomId || '') !== roomId);
     }
     if (this.activeBurnQueueItem && String(this.activeBurnQueueItem.roomId || '') === roomId) {
+      this.activeBurnQueueItem.cancelled = true;
       this.burnCancelRequests.add(roomId);
       this.mediaJobs.cancel(this.activeBurnQueueItem.id);
     }
@@ -2686,7 +2747,7 @@ class LiveRecordService {
   async cancelRoomExportTasks(room) {
     const relatedItems = this.exportQueue.filter((item) => this.isRoomRelatedExportItem(room, item));
     for (const item of relatedItems) {
-      this.cancelledExportQueueIds.add(item.id);
+      if (item === this.activeExportQueueItem) this.cancelledExportQueueIds.add(item.id);
       this.mediaJobs.cancel(item.id);
     }
     if (relatedItems.length) {
@@ -3137,7 +3198,9 @@ $result | ConvertTo-Json -Compress
     }
     const resolved = path.resolve(rawPath);
     const timeoutMs = Math.max(500, Number(options.timeoutMs || PATH_CREATE_TIMEOUT_MS));
-    if (process.platform !== 'win32') {
+    // Match the probe path. Spawning PowerShell for a local mkdir can take
+    // longer than the entire timeout under load. Keep mapped drives isolated.
+    if (process.platform !== 'win32' || isWindowsSystemDrivePath(resolved)) {
       await withTimeout(fsp.mkdir(resolved, { recursive: true }), timeoutMs, `创建目录超时：${resolved}`);
       return resolved;
     }
@@ -3736,10 +3799,13 @@ try {
 
   async startQrLogin() {
     this.clearLoginTimer();
+    const session = { status: 'waiting', message: '正在生成登录二维码', timer: null, polling: false };
+    this.loginSession = session;
     try {
       const { json } = await requestBiliJsonWithCookies(
         'https://passport.bilibili.com/x/passport-login/web/qrcode/generate'
       );
+      if (this.loginSession !== session) return this.getState();
       if (json.code !== 0 || !json.data?.url || !json.data?.qrcode_key) {
         throw new Error(json.message || '二维码生成失败');
       }
@@ -3753,40 +3819,32 @@ try {
         }
       });
 
-      this.loginSession = {
+      if (this.loginSession !== session) return this.getState();
+      Object.assign(session, {
         qrcodeKey: json.data.qrcode_key,
         qrImageDataUrl,
-        status: 'waiting',
         message: '请使用哔哩哔哩 App 扫码',
-        expiresAt: Date.now() + 180000,
-        timer: null,
-        polling: false
-      };
-      this.loginSession.timer = setInterval(() => {
+        expiresAt: Date.now() + 180000
+      });
+      session.timer = setInterval(() => {
+        if (this.loginSession !== session) return;
         this.pollQrLogin().catch((error) => {
-          if (!this.loginSession) {
-            return;
-          }
-          this.loginSession.status = 'error';
-          this.loginSession.message = error.message;
+          if (this.loginSession !== session) return;
+          session.status = 'error';
+          session.message = error.message;
           this.clearLoginTimer(false);
           this.log('error', `扫码登录失败：${error.message}`);
-          this.emitState();
+          this.markSettingsDirty();
         });
       }, 2200);
       this.log('info', '扫码登录二维码已生成。');
     } catch (error) {
-      this.loginSession = {
-        status: 'error',
-        message: error.message,
-        qrImageDataUrl: undefined,
-        expiresAt: undefined,
-        timer: null,
-        polling: false
-      };
+      if (this.loginSession !== session) return this.getState();
+      session.status = 'error';
+      session.message = error.message;
       this.log('error', `扫码登录启动失败：${error.message}`);
     }
-    this.emitState();
+    this.markSettingsDirty();
     return this.getState();
   }
 
@@ -3799,7 +3857,7 @@ try {
       session.status = 'expired';
       session.message = '二维码已过期，请重新生成';
       this.clearLoginTimer(false);
-      this.emitState();
+      this.markSettingsDirty();
       return;
     }
 
@@ -3810,6 +3868,7 @@ try {
           session.qrcodeKey
         )}`
       );
+      if (this.loginSession !== session) return;
       const data = json.data || {};
       const code = Number(data.code);
 
@@ -3818,26 +3877,27 @@ try {
       }
 
       if (code === 0) {
-        const mergedCookie = mergeCookieString(this.settings.cookie, [
-          ...cookies,
-          ...cookieHeadersFromLoginUrl(data.url)
-        ]);
-        if (!getCookieValue(mergedCookie, 'SESSDATA')) {
+        const received = [...cookies, ...cookieHeadersFromLoginUrl(data.url)];
+        if (!getCookieValue(mergeCookieString('', received), 'SESSDATA')) {
           throw new Error('登录成功但没有收到登录凭证');
         }
-        this.settings.cookie = mergedCookie;
-        await this.saveStore();
+        await this.settingsService.enqueueUpdate(async () => {
+          if (this.loginSession !== session) return;
+          const cookie = mergeCookieString(this.settings.cookie, received);
+          await this.settingsService.commit({ ...this.settings, cookie });
+        });
+        if (this.loginSession !== session) return;
         session.status = 'success';
         session.message = '登录成功，登录凭证已写入设置';
         this.clearLoginTimer(false);
         this.log('success', 'B 站扫码登录成功。');
-        this.emitState();
+        this.markSettingsDirty();
         setTimeout(() => {
-          if (this.loginSession?.status === 'success') {
+          if (this.loginSession === session) {
             this.loginSession = null;
-            this.emitState();
+            this.markSettingsDirty();
           }
-        }, 1800);
+        }, 1800).unref?.();
         return;
       }
 
@@ -3856,11 +3916,9 @@ try {
         session.message = data.message || json.message || `未知登录状态，状态码 ${code}`;
         this.clearLoginTimer(false);
       }
-      this.emitState();
+      this.markSettingsDirty();
     } finally {
-      if (this.loginSession) {
-        this.loginSession.polling = false;
-      }
+      session.polling = false;
     }
   }
 
@@ -3868,7 +3926,7 @@ try {
     this.clearLoginTimer();
     this.loginSession = null;
     this.log('info', '扫码登录已取消。');
-    this.emitState();
+    this.markSettingsDirty();
     return this.getState();
   }
 
@@ -3938,11 +3996,7 @@ try {
         room.monitoring = false;
         this.stopMonitorTimer(room.id);
         this.stopLivePushMonitor(room.id);
-        const retryTimer = this.streamStartRetryTimers.get(room.id);
-        if (retryTimer) clearTimeout(retryTimer);
-        this.streamStartRetryTimers.delete(room.id);
-        this.streamStartRetryRooms.delete(room.id);
-        this.reconnectPendingRooms.delete(room.id);
+        this.clearStreamStartRetry(room.id);
         if (this.isRoomRecording(room)) {
           await this.stopRecording(room.id);
         }
@@ -3970,6 +4024,11 @@ try {
     this.clearMergeRetryStatesForRoom(room.id);
     this.stopMonitorTimer(room.id);
     this.stopLivePushMonitor(room.id);
+    for (const [token, preview] of this.previewSessions) {
+      if (preview.roomId !== room.id) continue;
+      preview.close();
+      this.previewSessions.delete(token);
+    }
     this.rooms.delete(room.id);
     this.removingRoomIds.delete(room.id);
     await this.saveStore();
@@ -3981,15 +4040,27 @@ try {
   async refreshRoom(roomId, options = {}) {
     const room = this.getRoom(roomId);
     const silent = Boolean(options.silent);
+    const previousLiveStatus = room.liveStatus;
+    const previousCheck = room.lastCheckedAt;
     try {
-      const previousLiveStatus = room.liveStatus;
       const info = await this.fetchRoomInfo(room.id);
-      Object.assign(room, info, {
-        lastCheckedAt: Date.now(),
-        lastError: undefined
-      });
+      if (this.rooms.get(room.id) !== room || this.draining) return this.getState();
+      // The detail endpoint can lag behind a LIVE/PREPARING push. A slow
+      // metadata refresh must not reverse a newer status or notify twice.
+      const metadataOnly = options.metadataOnly || previousCheck !== room.lastCheckedAt || previousLiveStatus !== room.liveStatus;
+      if (metadataOnly) {
+        const { liveStatus, ...metadata } = info;
+        Object.assign(room, metadata);
+      } else {
+        Object.assign(room, info, { lastCheckedAt: Date.now(), lastError: undefined });
+        if (room.liveStatus !== 1) {
+          room.recordingManuallyStopped = false;
+          this.cancelPendingAutoStart(room);
+        }
+      }
       await this.saveStore();
-      if (previousLiveStatus !== undefined && previousLiveStatus !== room.liveStatus) {
+      if (this.rooms.get(room.id) !== room || this.draining) return this.getState();
+      if (!metadataOnly && previousLiveStatus !== undefined && previousLiveStatus !== room.liveStatus && info.liveStatus === room.liveStatus) {
         this.log(
           room.liveStatus === 1 ? 'success' : 'info',
           `${roomLabel(room)}：${room.liveStatus === 1 ? '开播' : '下播'}`
@@ -4015,13 +4086,14 @@ try {
         );
       }
     } catch (error) {
+      if (this.rooms.get(room.id) !== room || this.draining || options.metadataOnly) return this.getState();
       room.lastCheckedAt = Date.now();
       room.lastError = error.message;
       if (!silent) {
         this.log('error', `${roomLabel(room)} 刷新失败：${error.message}`);
       }
     }
-    this.emitState();
+    this.markRoomDirty(room.id);
     return this.getState();
   }
 
@@ -4107,7 +4179,7 @@ try {
 
     let masterInfo = null;
     const uid = Number(roomInfo.data?.uid || roomInit.data?.uid || 0);
-    if (uid) {
+    if (uid && !detailInfo?.anchor_info?.base_info?.uname) {
       try {
         const master = await this.fetchBiliJson(
           `https://api.live.bilibili.com/live_user/v1/Master/info?uid=${uid}`
@@ -4189,326 +4261,50 @@ try {
     response.end(asset.body);
   }
 
-  async startPreview(roomId) {
+  async startPreview(roomId, { preferAvc = false } = {}) {
     const room = this.getRoom(roomId);
-    if (!room.realRoomId || room.liveStatus !== 1) {
-      Object.assign(room, await this.fetchRoomInfo(room.id));
+    const { liveStatus, lastCheckedAt } = room;
+    const selected = { ...room };
+    const checkRoom = () => {
+      if (this.draining || this.rooms.get(room.id) !== room || this.removingRoomIds.has(room.id) ||
+          (room.liveStatus !== 1 && (room.lastCheckedAt !== lastCheckedAt || liveStatus !== room.liveStatus))) {
+        throw businessError('PREVIEW_CANCELLED', '直播间状态已变化，请重新打开预览。', 409);
+      }
+    };
+    if (!selected.realRoomId || selected.liveStatus !== 1) {
+      const info = await this.fetchRoomInfo(room.id);
+      checkRoom();
+      Object.assign(selected, info);
     }
-    if (room.liveStatus !== 1) {
+    if (selected.liveStatus !== 1) {
       throw businessError('ROOM_NOT_LIVE', `${roomLabel(room)} 当前未开播，无法打开实时预览。`, 409);
     }
-    const stream = await this.resolvePlayStream(room, { requireHls: true, purpose: '实时预览' });
-    const token = crypto.randomBytes(18).toString('base64url');
-    const expiresAt = Date.now() + PREVIEW_SESSION_TTL_MS;
-    this.previewSessions.set(token, {
-      roomId: room.id,
-      streamUrl: stream.url,
-      expiresAt
+    const stream = await this.resolvePlayStream(selected, { requireHls: true, preferAvc, purpose: '实时预览' });
+    checkRoom();
+    const session = new LivePreview(stream.url, () => {
+      session.close();
+      this.previewSessions.delete(session.token);
     });
-    this.prunePreviewSessions();
+    session.roomId = room.id;
+    this.previewSessions.set(session.token, session);
     this.log('info', `${roomLabel(room)} 已打开实时预览。`);
     return {
-      previewUrl: createPreviewProxyPath(token, stream.url),
-      expiresAt,
+      previewUrl: session.url,
+      expiresAt: session.expiresAt,
       stream: { ...stream, url: '[hidden]' }
     };
   }
 
   async startExportPreview(options = {}) {
-    const requestedPath = String(options.cleanPath || options.path || '').trim();
-    if (!requestedPath) {
-      throw businessError('INVALID_PREVIEW_REQUEST', '请选择要预览的视频文件。', 400);
-    }
-    const sourcePath = path.resolve(requestedPath);
-    if (!this.isKnownMediaPath(sourcePath)) {
-      throw businessError('INVALID_PREVIEW_REQUEST', '视频路径不在录像库或输出目录内。', 400);
-    }
-    const stat = await fsp.stat(sourcePath).catch(() => null);
-    if (!stat?.isFile()) {
-      throw businessError('RECORDING_NOT_FOUND', '视频文件不存在。', 404);
-    }
-    const id = this.createFileCacheId(sourcePath, stat, PREVIEW_CACHE_VERSION);
-    const previewDir = path.join(this.previewCacheDir, id);
-    const playlistPath = path.join(previewDir, 'index.m3u8');
-    const previewUrl = `/api/export/preview/${id}/index.m3u8`;
-    if (await isExistingFile(playlistPath)) {
-      this.exportPreview = {
-        id,
-        sourcePath,
-        previewUrl,
-        status: 'ready',
-        ready: true,
-        cached: true,
-        updatedAt: Date.now()
-      };
-      this.log('info', `已复用兼容预览缓存：${path.basename(sourcePath)}`);
-      this.emitState();
-      return { ok: true, id, previewUrl, ready: true, cached: true };
-    }
-    if (
-      ['queued', 'running'].includes(this.exportPreviewProgress?.status) &&
-      this.exportPreview?.id === id
-    ) {
-      return {
-        ok: true,
-        id,
-        jobId: this.exportPreviewProgress.id,
-        previewUrl,
-        ready: false,
-        cached: false,
-        progress: { ...this.exportPreviewProgress }
-      };
-    }
-    await this.cancelExportPreview({ silent: true });
-    const workingPreviewDir = `${previewDir}.work-${crypto.randomBytes(6).toString('hex')}`;
-    const workingPlaylistPath = path.join(workingPreviewDir, 'index.m3u8');
-    await fsp.mkdir(workingPreviewDir, { recursive: true });
-
-    const mediaInfo = await probeMediaFileInfo(this.ffmpegPath, sourcePath);
-    const durationSec = await this.resolveRecordingDuration({ cleanPath: sourcePath }, mediaInfo).catch(() => mediaInfo.durationSec || 0);
-    await this.waitForRuntimeCapabilities();
-    const previewCodec = this.getPreviewCodec();
-    this.requireAvailableBurnCodec(previewCodec, '兼容预览');
-    const previewCodecInfo = this.getBurnCodecInfo(previewCodec);
-    const previewDecoder = this.getHardwareDecoder(mediaInfo.videoInfo, previewCodec);
-    const progress = createFfmpegJobProgress({
-      kind: 'preview',
-      label: `生成兼容预览：${path.basename(sourcePath)}`,
-      outputPath: sourcePath,
-      durationSec,
-      codec: previewCodec,
-      codecKind: previewCodecInfo.kind,
-      decoder: previewDecoder.value,
-      decoderKind: previewDecoder.kind,
-      decoderLabel: previewDecoder.label
-    });
-    progress.status = 'queued';
-    progress.message = '兼容预览已排队，等待媒体资源';
-    clearTimeout(this.exportPreviewClearTimer);
-    this.exportPreviewProgress = progress;
-    this.exportPreview = {
-      id,
-      sourcePath,
-      previewUrl,
-      status: 'queued',
-      ready: false,
-      cached: false,
-      updatedAt: Date.now()
-    };
-    this.emitState('mediaJob');
-    this.log(
-      'info',
-      `兼容预览已加入队列：${path.basename(sourcePath)}（${
-        previewCodecInfo.kind === 'hardware' ? '硬件' : '软件'
-      }编码 ${previewCodec}，${previewDecoder.kind === 'hardware' ? `${previewDecoder.label} 硬件解码` : 'CPU 解码'}）`
-    );
-    const previewLeasePromise = this.mediaJobs.acquire({
-      id: progress.id,
-      type: 'preview',
-      ...this.getTranscodeResourcePlan(previewCodec, mediaInfo.videoInfo, { lightweight: true }),
-      cancel: () => this.cancelExportPreview({ silent: true }).catch(() => {})
-    });
-
-    void previewLeasePromise
-      .then((previewLease) => {
-        if (
-          this.exportPreviewProgress?.id !== progress.id ||
-          this.exportPreviewProgress.status === 'cancelled'
-        ) {
-          previewLease.release();
-          fsp.rm(workingPreviewDir, { recursive: true, force: true }).catch(() => {});
-          return;
-        }
-        progress.status = 'running';
-        progress.workStartedAt = Date.now();
-        progress.updatedAt = progress.workStartedAt;
-        progress.message = '正在生成兼容预览';
-        if (this.exportPreview?.id === id) {
-          this.exportPreview.status = 'running';
-          this.exportPreview.updatedAt = Date.now();
-        }
-        this.emitState('mediaJob');
-
-    const handlePreviewStderr = (line) => {
-      if (this.exportPreviewProgress?.id === progress.id && updateFfmpegJobProgress(this.exportPreviewProgress, line)) {
-        this.emitState('mediaJob');
-      }
-      if (/error|failed|invalid/i.test(line)) {
-        this.log('warn', `兼容预览：${compactLogLine(line)}`);
-      }
-    };
-    const runPreviewWithFallback = async () => {
-      let activeCodec = previewCodec;
-      let activeDecoder = previewDecoder;
-      for (;;) {
-        try {
-          await runFfmpegJob(
-            this.ffmpegPath,
-            createPreviewHlsArgs({
-              inputPath: sourcePath,
-              playlistPath: workingPlaylistPath,
-              segmentPattern: path.join(workingPreviewDir, 'segment_%05d.ts'),
-              codec: activeCodec,
-              decoder: activeDecoder.value,
-              sourceCodec: previewDecoder.codec
-            }),
-            handlePreviewStderr,
-            {
-              onChild: (child) => {
-                this.exportPreviewProcess = child;
-              }
-            }
-          );
-          return;
-        } catch (error) {
-          if (this.exportPreviewProgress?.id !== progress.id || this.exportPreviewProgress.status !== 'running') {
-            throw error;
-          }
-          if (activeDecoder.kind === 'hardware' && isFfmpegHardwareDecodeError(error)) {
-            this.log(
-              'warn',
-              `兼容预览的 ${activeDecoder.label} 硬件解码不支持当前视频，立即改用 CPU 解码：${compactLogLine(error.message)}`
-            );
-            activeDecoder = { value: 'software', label: 'CPU', kind: 'software' };
-          } else {
-            throw error;
-          }
-          progress.codec = activeCodec;
-          progress.codecKind = activeCodec.includes('libx') ? 'software' : 'hardware';
-          this.setProgressDecoder(progress, activeDecoder);
-          progress.currentTimeSec = 0;
-          progress.percent = durationSec > 0 ? 0 : null;
-          progress.estimatedRemainingSec = null;
-          progress.message = '正在使用兼容路径重新生成预览';
-          this.emitState('mediaJob');
-          await fsp.rm(workingPreviewDir, { recursive: true, force: true }).catch(() => {});
-          await fsp.mkdir(workingPreviewDir, { recursive: true });
-        }
-      }
-    };
-
-    runPreviewWithFallback()
-      .then(async () => {
-        if (this.exportPreviewProgress?.id !== progress.id) {
-          return;
-        }
-        const generatedEntries = await fsp.readdir(workingPreviewDir);
-        if (!generatedEntries.includes('index.m3u8') || !generatedEntries.some((name) => name.endsWith('.ts'))) {
-          throw new Error('兼容预览没有生成可播放的 HLS 分片。');
-        }
-        await fsp.rm(previewDir, { recursive: true, force: true }).catch(() => {});
-        await fsp.rename(workingPreviewDir, previewDir);
-        if (this.exportPreviewProgress?.id === progress.id) {
-          finishFfmpegJobProgress(this.exportPreviewProgress, 'completed', '兼容预览已生成');
-        }
-        this.exportPreview = {
-          id,
-          sourcePath,
-          previewUrl,
-          status: 'ready',
-          ready: true,
-          cached: false,
-          updatedAt: Date.now()
-        };
-        this.log('success', `兼容预览已生成：${path.basename(sourcePath)}`);
-      })
-      .catch((error) => {
-        if (this.exportPreviewProgress?.id !== progress.id) {
-          return;
-        }
-        if (this.exportPreviewProgress.status === 'cancelled') {
-          return;
-        }
-        if (this.exportPreviewProgress?.id === progress.id) {
-          finishFfmpegJobProgress(this.exportPreviewProgress, 'error', `兼容预览失败：${error.message}`);
-        }
-        this.exportPreview = {
-          id,
-          sourcePath,
-          previewUrl,
-          status: 'error',
-          ready: false,
-          cached: false,
-          message: error.message,
-          updatedAt: Date.now()
-        };
-        this.log('error', `生成兼容预览失败：${error.message}`);
-      })
-      .finally(() => {
-        previewLease.release();
-        fsp.rm(workingPreviewDir, { recursive: true, force: true }).catch(() => {});
-        if (this.exportPreviewProgress?.id === progress.id) {
-          this.exportPreviewProcess = null;
-          this.exportPreviewClearTimer = setTimeout(() => {
-            if (this.exportPreviewProgress?.id === progress.id && this.exportPreviewProgress.status !== 'running') {
-              this.exportPreviewProgress = null;
-              this.emitState('mediaJob');
-            }
-          }, 5000);
-          this.exportPreviewClearTimer.unref?.();
-        }
-        this.emitState('mediaJob');
-      });
-      })
-      .catch((error) => {
-        if (this.exportPreviewProgress?.id !== progress.id) {
-          fsp.rm(workingPreviewDir, { recursive: true, force: true }).catch(() => {});
-          return;
-        }
-        if (this.exportPreviewProgress.status === 'cancelled') {
-          fsp.rm(workingPreviewDir, { recursive: true, force: true }).catch(() => {});
-          return;
-        }
-        finishFfmpegJobProgress(this.exportPreviewProgress, 'error', `兼容预览失败：${error.message}`);
-        this.exportPreview = {
-          id,
-          sourcePath,
-          previewUrl,
-          status: 'error',
-          ready: false,
-          cached: false,
-          message: error.message,
-          updatedAt: Date.now()
-        };
-        this.log('error', `生成兼容预览失败：${error.message}`);
-        fsp.rm(workingPreviewDir, { recursive: true, force: true }).catch(() => {});
-        this.emitState('mediaJob');
-      });
-
-    return { ok: true, id, jobId: progress.id, previewUrl, ready: false, cached: false, progress: { ...progress } };
+    return this.exportPreviewService.start(options);
   }
 
   async cancelExportPreview(options = {}) {
-    const progress = this.exportPreviewProgress;
-    const queued = progress?.status === 'queued';
-    if (this.exportPreviewProcess) {
-      requestFfmpegStop(this.exportPreviewProcess, { graceful: false, timeoutMs: 1500 });
-      this.exportPreviewProcess = null;
-    }
-    if (queued && progress?.id) {
-      this.mediaJobs.cancel(progress.id);
-    }
-    if (progress?.status === 'running' || queued) {
-      finishFfmpegJobProgress(progress, 'cancelled', queued ? '已取消排队中的兼容预览' : '兼容预览已取消');
-    }
-    if (this.exportPreview && ['queued', 'running'].includes(this.exportPreview.status)) {
-      this.exportPreview = {
-        ...this.exportPreview,
-        status: 'cancelled',
-        ready: false,
-        message: queued ? '已取消排队中的兼容预览' : '兼容预览已取消',
-        updatedAt: Date.now()
-      };
-    }
-    if (!options.silent && (queued || this.exportPreview?.status === 'running' || this.exportPreview?.status === 'cancelled')) {
-      this.log('info', queued ? '已取消排队中的兼容预览。' : '已取消当前兼容预览生成。');
-    }
-    this.emitState('mediaJob');
-    return this.getState();
+    return this.exportPreviewService.cancel(options);
   }
 
   async serveExportPreview(parsed, request, response) {
-    const match = /^\/api\/export\/preview\/([a-f0-9]+)\/([^/?#]+)$/i.exec(parsed.pathname);
+    const match = /^\/api\/export\/preview\/([a-f0-9]+(?:-capture)?)\/([^/?#]+)$/i.exec(parsed.pathname);
     if (!match) {
       writeJson(response, 404, { error: '兼容预览地址无效' });
       return;
@@ -4520,6 +4316,7 @@ try {
       writeJson(response, 403, { error: '兼容预览文件类型不允许' });
       return;
     }
+    await this.previewCacheReady;
     const previewDir = path.join(this.previewCacheDir, id);
     const filePath = path.resolve(previewDir, fileName);
     const previewRoot = path.resolve(previewDir);
@@ -4532,6 +4329,7 @@ try {
       writeJson(response, 404, { error: '兼容预览尚未生成完成' });
       return;
     }
+    this.exportPreviewService.touchCapture(id);
     response.writeHead(200, {
       'Content-Type': ext === '.m3u8' ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'video/mp2t',
       'Content-Length': String(stat.size),
@@ -4541,76 +4339,33 @@ try {
   }
 
   createFileCacheId(filePath, stat, version) {
+    const absolute = path.resolve(filePath);
+    const key = process.platform === 'win32' ? absolute.toLowerCase() : absolute;
     return crypto
       .createHash('sha1')
-      .update(`${version}|${path.resolve(filePath).toLowerCase()}|${stat.size}|${Math.round(Number(stat.mtimeMs || 0))}`)
+      .update(`${version}|${key}|${stat.dev}|${stat.ino}|${stat.size}|${stat.mtimeMs}`)
       .digest('hex')
       .slice(0, 32);
   }
 
   async servePreview(parsed, request, response) {
-    const match = /^\/api\/preview\/([^/]+)\/([^/?#]+)/.exec(parsed.pathname);
-    if (!match) {
-      writeJson(response, 404, { error: '预览地址无效' });
-      return;
-    }
-    const [, token, encodedUrl] = match;
-    const session = this.previewSessions.get(token);
+    const match = /^\/api\/preview\/([\w-]+)\/([\w.-]+)$/.exec(parsed.pathname);
+    const session = match && this.previewSessions.get(match[1]);
     if (!session || session.expiresAt < Date.now()) {
-      this.previewSessions.delete(token);
       writeJson(response, 404, { error: '实时预览已过期，请重新打开。' });
       return;
     }
-
-    let target;
+    const target = session.resolve(match[2]);
+    if (!target) {
+      writeJson(response, 404, { error: '预览分片不存在或已过期。' });
+      return;
+    }
     try {
-      target = new URL(decodePreviewUrl(encodedUrl));
+      await session.relay(target, request, response, this.settings.cookie);
     } catch {
-      writeJson(response, 400, { error: '预览资源地址无效' });
-      return;
-    }
-    if (!['http:', 'https:'].includes(target.protocol)) {
-      writeJson(response, 400, { error: '预览资源协议无效' });
-      return;
-    }
-
-    session.expiresAt = Date.now() + PREVIEW_SESSION_TTL_MS;
-    try {
-      const body = await requestUrlBuffer(target.toString(), {
-        headersForUrl: (nextTarget) => createPreviewProxyHeaders(nextTarget, this.settings.cookie, request.headers.range),
-        validateUrl: (nextTarget) => validateRemoteUrl(nextTarget),
-        allowProxy: false,
-        retries: 2,
-        timeoutMs: 20000,
-        maxRedirects: 4,
-        maxBytes: 256 * 1024 * 1024
-      });
-      if (isPreviewPlaylist(target, body)) {
-        if (body.length > MAX_PREVIEW_PLAYLIST_BYTES) {
-          writeJson(response, 502, { error: '远端预览清单过大' });
-          return;
-        }
-        const playlist = rewriteHlsManifest(body.toString('utf8'), target, token);
-        writeText(response, 200, playlist, 'application/vnd.apple.mpegurl; charset=utf-8');
-        return;
-      }
-      response.writeHead(200, {
-        'Content-Type': previewMimeType(target.pathname),
-        'Content-Length': String(body.length),
-        'Cache-Control': 'no-store'
-      });
-      response.end(body);
-    } catch (error) {
-      writeJson(response, 502, { error: `实时预览获取失败：${error.message}` });
-    }
-  }
-
-  prunePreviewSessions() {
-    const now = Date.now();
-    for (const [token, session] of this.previewSessions) {
-      if (session.expiresAt < now) {
-        this.previewSessions.delete(token);
-      }
+      if (request.aborted || response.destroyed || response.writableEnded) return;
+      if (response.headersSent) response.destroy();
+      else writeJson(response, 502, { error: '实时预览读取中断，请重新打开。' });
     }
   }
 
@@ -4639,22 +4394,20 @@ try {
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store'
     };
-    if (!range) {
+    if (!range || request.method === 'HEAD') {
       response.writeHead(200, { ...headers, 'Content-Length': String(total) });
-      pipeLocalFileToResponse(filePath, request, response);
+      if (!total || request.method === 'HEAD') response.end();
+      else pipeLocalFileToResponse(filePath, request, response, { start: 0, end: total - 1 });
       return;
     }
 
     const match = /^bytes=(\d*)-(\d*)$/i.exec(range);
-    if (!match) {
-      response.writeHead(416, { 'Content-Range': `bytes */${total}` });
-      response.end();
-      return;
-    }
-    const start = match[1] ? Number(match[1]) : 0;
-    const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
-      response.writeHead(416, { 'Content-Range': `bytes */${total}` });
+    // Players often read the MP4 index using a suffix byte range.
+    const suffix = match && !match[1];
+    const start = suffix ? Math.max(0, total - Number(match[2])) : Number(match?.[1]);
+    const end = !suffix && match?.[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= total) {
+      response.writeHead(416, { ...headers, 'Content-Range': `bytes */${total}` });
       response.end();
       return;
     }
@@ -4782,20 +4535,30 @@ try {
   }
 
   assertExportSourcePath(filePath) {
-    if (this.manualCleanupSourcePaths?.has(path.resolve(filePath))) {
+    if (this.manualCleanupSourcePaths.has(mediaPathKey(filePath))) {
       throw businessError('MERGE_SOURCE_CLEANUP_PENDING', '合并成片已验收，所选源文件正在清理，请使用合并成片。', 409);
     }
     if (!this.isPathInRecordingLibrary(filePath) || !this.isRecordingMediaFileName(filePath)) {
-      throw new Error('导出源文件必须位于录像库目录且符合录播文件名格式。');
+      throw businessError('INVALID_EXPORT_PATH', '导出源文件必须位于录像库目录且符合录播文件名格式。', 400);
     }
   }
 
-  assertExportOutputPath(outputDir, outputPath) {
-    if (!this.isPathInRecordingLibrary(outputDir) || !this.isPathInRecordingLibrary(outputPath)) {
-      throw new Error('导出目录和输出文件必须位于录像库目录。');
+  assertDerivedMediaPath(source, outputPath) {
+    const name = path.basename(outputPath);
+    const clip = /\.clip_\d+(?:_\d+)?-\d+(?:_\d+)?\.clean\.(?:mp4|mkv)$/i.test(name);
+    if ((source && mediaPathKey(outputPath) === mediaPathKey(source)) ||
+        (!clip && /\.(?:clean|merged|recording)\.(?:mp4|mkv)$/i.test(name))) {
+      throw businessError('OUTPUT_CONFLICT', '输出路径与源录像或录制分段冲突，请另选成片文件名。', 409);
     }
+  }
+
+  assertExportOutputPath(outputDir, outputPath, source) {
+    if (!this.isPathInRecordingLibrary(outputDir) || !this.isPathInRecordingLibrary(outputPath)) {
+      throw businessError('INVALID_EXPORT_PATH', '导出目录和输出文件必须位于录像库目录。', 400);
+    }
+    this.assertDerivedMediaPath(source, outputPath);
     if (!this.isRecordingMediaFileName(outputPath)) {
-      throw new Error('导出文件名必须符合录播文件命名格式。');
+      throw businessError('INVALID_EXPORT_PATH', '导出文件名必须符合录播文件命名格式。', 400);
     }
   }
 
@@ -5044,9 +4807,7 @@ try {
       .catch(() => {})
       .then(async () => {
         const payload = { ...diagnostics, writePromise: undefined, diagnosticsPath: path.basename(diagnostics.diagnosticsPath) };
-        const temporaryPath = `${diagnostics.diagnosticsPath}.${process.pid}.${Date.now()}.tmp`;
-        await fsp.writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o660 });
-        await atomicReplaceFile(temporaryPath, diagnostics.diagnosticsPath);
+        await writeJsonSidecar(diagnostics.diagnosticsPath, payload);
       });
     return diagnostics.writePromise;
   }
@@ -5173,22 +4934,26 @@ try {
           }
         }
       }
-      // A successful play-info response already includes the selected quality and accept_qn list.
-      // Avoid repeating the same heavy request for every lower quality during the critical start path.
-      if (candidates.length > 0) {
+      // A streaming-only FLV response is sufficient to start recording but
+      // cannot be played by an HLS preview. Only preview may try another qn.
+      if (options.requireHls ? candidates.some(isHlsPreviewCandidate) : candidates.length > 0) {
         break;
       }
     }
 
-    const selectableCandidates = options.requireHls ? candidates.filter(isHlsPreviewCandidate) : candidates;
+    let selectableCandidates = options.requireHls ? candidates.filter(isHlsPreviewCandidate) : candidates;
+    if (options.requireHls && options.preferAvc) {
+      const browserCompatible = selectableCandidates.filter(item => /avc|h264/i.test(item.codec));
+      if (browserCompatible.length) selectableCandidates = browserCompatible;
+    }
     if (selectableCandidates.length === 0) {
       if (lastPlayError) {
         throw lastPlayError;
       }
-      throw new Error(
+      throw businessError('STREAM_UNAVAILABLE',
         options.requireHls
           ? '没有拿到浏览器可播放的 HLS 直播流，请稍后刷新或确认直播间已开播。'
-          : '没有拿到可用直播流，可能未登录、未开播或清晰度受限。'
+          : '没有拿到可用直播流，可能未登录、未开播或清晰度受限。', 409
       );
     }
 
@@ -5238,30 +5003,40 @@ try {
     const liveSessionId = String(options.liveSessionId || crypto.randomUUID());
     const startRecordingCalledAt = Date.now();
     const startRecordingMono = monotonicNowMs();
-    if (this.hasActiveRecordingSession(room) || (this.reconnectPendingRooms.has(room.id) && !options.streamReconnect)) {
+    const pendingStart = this.streamStartRetryTimers.get(room.id)?.options;
+    if (this.hasActiveRecordingSession(room) || pendingStart?.streamReconnect || pendingStart?.segmentContinue) {
       if (!autoStart) {
         throw businessError('RECORDING_ALREADY_ACTIVE', `${roomLabel(room)} 已有录制任务正在进行。`, 409);
       }
       return this.getState();
     }
-    this.recordingStartLocks.add(room.id);
+    // Turning off automatic recording cancels an initial start, while a
+    // manually started recording must still be able to rotate segments.
+    const automatic = autoStart && !options.segmentContinue && (!options.streamReconnect || options.segmentReason === 'crash-recovery');
+    if (automatic && (room.monitoring === false || room.autoRecord === false)) return this.getState();
+    this.clearStreamStartRetry(room.id);
+    const start = { automatic, liveSessionId, reconnecting: Boolean(options.streamReconnect), cancelled: false };
+    this.recordingStartLocks.set(room.id, start);
     if (!autoStart) room.recordingManuallyStopped = false;
     const startCancellationVersion = Number(room.recordingStartCancellationVersion || 0);
-    const startCancelled = () => Number(room.recordingStartCancellationVersion || 0) !== startCancellationVersion;
+    const startCancelled = () => start.cancelled || this.draining || this.rooms.get(room.id) !== room ||
+      Number(room.recordingStartCancellationVersion || 0) !== startCancellationVersion;
     room.recordingState = 'waiting-stream';
-    this.emitState();
+    this.markRoomDirty(room.id);
     let streamResolved = false;
     let initialIdentityRefreshed = false;
 
     try {
       if (!room.realRoomId || room.liveStatus !== 1) {
-        Object.assign(room, await this.fetchRoomInfo(room.id));
+        const info = await this.fetchRoomInfo(room.id);
+        if (startCancelled()) return this.getState();
+        Object.assign(room, info);
         initialIdentityRefreshed = true;
       }
       if (room.liveStatus !== 1) {
         const error = businessError('ROOM_NOT_LIVE', `${roomLabel(room)} 当前未开播，无法开始录制。`, 409);
         this.log('warn', error.message);
-        this.emitState();
+        this.markRoomDirty(room.id);
         if (!autoStart) {
           throw error;
         }
@@ -5313,7 +5088,12 @@ try {
       const streamResolvedAt = Date.now();
       if (startCancelled()) return this.getState();
       if (refreshedIdentity) {
-        const identity = await refreshedIdentity;
+        // Metadata is optional. The stream may already be playing while a
+        // slow room-detail request retries several HTTP endpoints.
+        const identity = await withTimeout(refreshedIdentity, 1000, '房间资料仍在刷新').catch(() => {
+          this.log('info', `${roomLabel(room)} 直播流已就绪，沿用现有房间资料开始录制。`);
+          return null;
+        });
         if (startCancelled()) return this.getState();
         if (identity) {
           room.title = String(identity.title ?? room.title ?? '');
@@ -5323,6 +5103,7 @@ try {
       const timestamp = formatTimestamp(new Date());
       const outputRoot = String(this.settings.outputDir || '').trim() || this.settings.outputDir;
       await this.ensureRecordingOutputRootReady(outputRoot, { label: '录像保存根目录' });
+      if (startCancelled()) return this.getState();
       const roomFolder =
         sanitizeFilename(`${room.realRoomId || room.id}-${room.anchor || 'anchor'}`).slice(0, 48) || `room-${room.id}`;
       const liveFolder = sanitizeFilename(`${timestamp}-${room.title || 'live'}`).slice(0, 72) || timestamp;
@@ -5330,13 +5111,17 @@ try {
       await this.ensureDirectoryReady(outputDir, { label: '本场录像保存目录' });
       await assertDiskSpace(outputDir);
 
-      const baseName = sanitizeFilename(
-        `${room.realRoomId || room.id}_${room.anchor || 'anchor'}_${timestamp}`
-      ).slice(0, process.platform === 'win32' ? Math.max(24, 220 - path.resolve(outputDir).length) : 120);
+      if (startCancelled()) return this.getState();
+      const { baseName, danmakuPath } = await reserveCaptureName({
+        directory: outputDir, roomId: room.realRoomId || room.id, anchor: room.anchor, timestamp
+      });
+      if (startCancelled()) {
+        await fsp.rm(danmakuPath, { force: true }).catch(() => {});
+        return this.getState();
+      }
       const container = normalizeContainer(options.outputContainer || this.settings.outputContainer);
       const cleanPath = path.join(outputDir, `${baseName}.clean.${container}`);
       const capturePath = container === 'mp4' ? path.join(outputDir, `${baseName}.recording.mkv`) : cleanPath;
-      const danmakuPath = path.join(outputDir, `${baseName}.danmaku.jsonl`);
       const avatarManifestPath = deriveAvatarManifestPath(cleanPath);
       const avatarDirectory = deriveAvatarDirectory(cleanPath);
       const sceneCachePath = deriveSceneCachePath(cleanPath);
@@ -5570,7 +5355,6 @@ try {
         ...this.getRecordingMediaResourcePlan(),
         cancel: () => this.stopRecording(room.id).catch(() => {})
       });
-      this.reconnectPendingRooms.delete(room.id);
       this.getOrCreateLiveDiagnostics(room, session);
       if (session.liveDetectedAt) {
         const streamLookupMs = Math.max(0, Number(session.streamResolvedAt || ffmpegSpawnAt) - session.liveDetectedAt);
@@ -5582,7 +5366,7 @@ try {
           )} 秒，-> FFmpeg ${(spawnDelayMs / 1000).toFixed(2)} 秒。`
         );
       }
-      this.writeActiveSegmentMetadata(room, session).catch((error) => {
+      session.activeMetadataWrite = this.writeActiveSegmentMetadata(room, session).catch((error) => {
         this.log('warn', `${roomLabel(room)} 写入断电恢复标记失败：${error.message}`);
       });
       this.scheduleAvatarManifestWrite(session, 'recording').catch((error) => {
@@ -5614,10 +5398,10 @@ try {
         });
       }
 
-      ffmpeg.stderr.on('data', (chunk) => {
-        const text = chunk.toString('utf8');
+      ffmpeg.stderr.setEncoding('utf8');
+      ffmpeg.stderr.on('data', (text) => {
         session.ffmpegLogBuffer = `${session.ffmpegLogBuffer}${text}`.slice(-12000);
-        this.processRecordingFfmpegOutput(room, session, text);
+        this.consumeRecordingOutput(room, session, text);
         if (!session.videoInfo) {
           session.ffmpegProbeBuffer = `${session.ffmpegProbeBuffer}${text}`.slice(-6000);
           const videoInfo = parseFfmpegVideoInfo(session.ffmpegProbeBuffer);
@@ -5644,7 +5428,7 @@ try {
                 videoInfo.fps ? ` @ ${videoInfo.fps}fps` : ''
               }`
             );
-            this.emitState();
+            this.markRoomDirty(room.id);
           }
         }
         if (/(error|failed|invalid|HTTP\s+(?:403|404)|server returned\s+(?:403|404))/i.test(text)) {
@@ -5657,6 +5441,7 @@ try {
       });
 
       ffmpeg.on('close', async (code, signal) => {
+        this.consumeRecordingOutput(room, session, '', true);
         const captureSize = await getFileSize(session.capturePath || session.cleanPath);
         if (captureSize <= 0) {
           const detail = compactLogLine(session.ffmpegLogBuffer || '没有 stderr 输出');
@@ -5687,64 +5472,90 @@ try {
         }
         this.log('warn', `${roomLabel(room)} 弹幕连接失败：${error.message}`);
         this.scheduleDanmakuReconnect(room, session, error.message);
-        this.emitState();
+        this.markRoomDirty(room.id);
       });
 
-      this.emitState();
+      this.markRoomDirty(room.id);
     } catch (error) {
       if (startCancelled()) return this.getState();
       room.lastError = error.message;
       room.recording = false;
       room.recordingState = 'failed';
-      this.reconnectPendingRooms.delete(room.id);
       this.log('error', `${roomLabel(room)} 开始录制失败：${error.message}`);
       if (autoStart && !streamResolved && room.monitoring && room.liveStatus === 1) {
-        this.scheduleInitialStreamRetry(room, options, error.message);
+        this.scheduleStreamRetry(room, options, { reason: error.message });
       }
-      this.emitState();
+      this.markRoomDirty(room.id);
       if (!autoStart) {
         throw error;
       }
     } finally {
       this.recordingStartLocks.delete(room.id);
-      if (!this.recordingSessions.has(room.id)) {
-        this.reconnectPendingRooms.delete(room.id);
+      if (!this.recordingSessions.has(room.id) && !this.hasRecordingIntent(room)) {
+        if (room.recordingState === 'waiting-stream') room.recordingState = 'completed';
+        if (options.mergeGroup) this.finishIdleRecordingGroup(room, options);
       }
-      this.emitState();
+      this.markRoomDirty(room.id);
     }
     return this.getState();
   }
 
-  scheduleInitialStreamRetry(room, previousOptions = {}, reason = '') {
+  clearStreamStartRetry(roomId) {
+    const retry = this.streamStartRetryTimers.get(roomId);
+    clearTimeout(retry?.timer);
+    this.streamStartRetryTimers.delete(roomId);
+    return retry?.options;
+  }
+
+  cancelPendingAutoStart(room) {
+    const offline = !room.monitoring || room.liveStatus !== 1;
+    const start = this.recordingStartLocks.get(room.id);
+    if (start?.automatic || (offline && start?.reconnecting)) start.cancelled = true;
+    const retry = this.streamStartRetryTimers.get(room.id);
+    if (retry && (offline || retry.automatic)) {
+      this.clearStreamStartRetry(room.id);
+      this.finishIdleRecordingGroup(room, retry.options);
+    }
+    if (['waiting-stream', 'reconnecting'].includes(room.recordingState) && !this.hasRecordingIntent(room)) {
+      room.recordingState = 'completed';
+      this.markRoomDirty(room.id);
+    }
+  }
+
+  scheduleStreamRetry(room, previousOptions = {}, { reason = '', reconnect = false } = {}) {
+    const automatic = !previousOptions.segmentContinue && (!previousOptions.streamReconnect || previousOptions.segmentReason === 'crash-recovery');
+    if (automatic && !room?.autoRecord) return;
     if (!room?.id || this.draining || this.streamStartRetryTimers.has(room.id) || !room.monitoring || room.liveStatus !== 1) {
       return;
     }
-    const attempt = Math.min(8, Number(previousOptions.streamStartRetryAttempt || 0) + 1);
-    const delayMs = Math.min(20_000, 1_000 * 2 ** Math.min(attempt - 1, 4));
-    this.streamStartRetryRooms.add(room.id);
-    room.recordingState = 'waiting-stream';
-    this.log(
-      'info',
-      `${roomLabel(room)} 直播流尚未稳定，${(delayMs / 1000).toFixed(1)} 秒后重试第 ${attempt} 次${reason ? `：${reason}` : ''}`
-    );
+    const attempt = reconnect ? previousOptions.streamReconnectAttempt :
+      Math.min(8, Number(previousOptions.streamStartRetryAttempt || 0) + 1);
+    const delayMs = reconnect
+      ? Math.min(30_000, 1_200 * 2 ** Math.min(attempt - 1, 5)) + Math.floor(Math.random() * 500)
+      : Math.min(20_000, 1_000 * 2 ** Math.min(attempt - 1, 4));
+    const options = { ...previousOptions, streamStartRetryAttempt: reconnect ? 0 : attempt, silentNotify: true };
+    room.recordingState = reconnect ? 'reconnecting' : 'waiting-stream';
+    this.log(reconnect ? 'warn' : 'info', reconnect
+      ? `${roomLabel(room)} 将在 ${(delayMs / 1000).toFixed(1)} 秒后进行第 ${attempt} 次视频断流续录。`
+      : `${roomLabel(room)} 直播流尚未稳定，${(delayMs / 1000).toFixed(1)} 秒后重试第 ${attempt} 次${reason ? `：${reason}` : ''}`);
     const timer = setTimeout(() => {
-      this.streamStartRetryTimers.delete(room.id);
-      this.streamStartRetryRooms.delete(room.id);
-      if (!room.monitoring || room.liveStatus !== 1 || this.hasActiveRecordingSession(room)) {
-        this.emitState();
+      if (this.streamStartRetryTimers.get(room.id)?.timer !== timer) return;
+      this.clearStreamStartRetry(room.id);
+      if (this.draining || this.rooms.get(room.id) !== room) return;
+      if (!room.monitoring || room.liveStatus !== 1 || room.recordingManuallyStopped ||
+          (automatic && !room.autoRecord) || this.hasActiveRecordingSession(room)) {
+        if (!this.isRoomRecording(room)) room.recordingState = 'completed';
+        this.finishIdleRecordingGroup(room, options);
+        this.markRoomDirty(room.id);
         return;
       }
-      this.startRecording(room.id, true, {
-        ...previousOptions,
-        streamStartRetryAttempt: attempt,
-        silentNotify: true
-      }).catch((error) => {
+      this.startRecording(room.id, true, options).catch((error) => {
         this.log('warn', `${roomLabel(room)} 等待稳定流重试失败：${error.message}`);
       });
     }, delayMs);
     timer.unref?.();
-    this.streamStartRetryTimers.set(room.id, timer);
-    this.emitState();
+    this.streamStartRetryTimers.set(room.id, { timer, automatic, options });
+    this.markRoomDirty(room.id);
   }
 
   incrementDanmakuDrop(session, reason, count = 1) {
@@ -5756,7 +5567,7 @@ try {
   }
 
   resolveSessionVideoTime(session, receivedMono) {
-    const eventMono = Number(receivedMono || monotonicNowMs());
+    const eventMono = Number(receivedMono ?? monotonicNowMs());
     const originMono = Number(session?.mediaClock?.originMono);
     if (!Number.isFinite(originMono)) {
       // Events received before the first frame belong at the beginning of the
@@ -5767,6 +5578,7 @@ try {
   }
 
   getSessionMediaDurationSec(session) {
+    if (session?.firstMediaOutTimeSec == null || session.lastMediaOutTimeSec == null) return 0;
     const last = Number(session?.lastMediaOutTimeSec);
     const first = Number(session?.firstMediaOutTimeSec);
     if (!Number.isFinite(last) || !Number.isFinite(first)) return 0;
@@ -5794,7 +5606,7 @@ try {
     ) {
       this.transitionRecordingState(room, session, 'recording');
       this.log('success', `${roomLabel(room)} 已确认首帧与媒体时间轴，正式进入录制。`);
-      this.emitState();
+      this.markRoomDirty(room.id);
     }
   }
 
@@ -5822,7 +5634,7 @@ try {
     const mediaAdvanced = !previousMono || outTime > previousTime + 0.0005;
     if (!mediaAdvanced) return;
     session.lastMediaOutTimeSec = Math.max(0, outTime);
-    if (!Number.isFinite(Number(session.firstMediaOutTimeSec))) {
+    if (session.firstMediaOutTimeSec == null || !Number.isFinite(Number(session.firstMediaOutTimeSec))) {
       session.firstMediaOutTimeSec = outTime;
     }
     session.lastMediaProgressMono = observedMono;
@@ -5872,7 +5684,16 @@ try {
       `${roomLabel(room)} ${problemLabel}：${detail}；将结束当前分段并新建文件。`
     );
     requestFfmpegStop(session.ffmpeg, { graceful: false, timeoutMs: 1500 });
-    this.emitState();
+    this.markRoomDirty(room.id);
+  }
+
+  consumeRecordingOutput(room, session, chunk, flush = false) {
+    // FFmpeg writes progress to stderr in arbitrary chunks. A partial
+    // out_time_us must never appear as a timestamp jumping backwards.
+    const text = (session.outputRemainder || '') + chunk;
+    const boundary = flush ? text.length : Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1;
+    session.outputRemainder = text.slice(boundary).slice(-8192);
+    if (boundary) this.processRecordingFfmpegOutput(room, session, text.slice(0, boundary));
   }
 
   processRecordingFfmpegOutput(room, session, text) {
@@ -5990,21 +5811,12 @@ try {
 
   scheduleAvatarManifestWrite(session, status = 'recording') {
     const capture = this.ensureAvatarCaptureState(session);
+    clearTimeout(capture.manifestTimer);
+    capture.manifestTimer = null;
     const operation = capture.manifestWriteChain.then(async () => {
       const manifestPath = capture.manifestPath;
-      const temporaryPath = `${manifestPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
       await fsp.mkdir(path.dirname(manifestPath), { recursive: true, mode: 0o770 });
-      await fsp.writeFile(
-        temporaryPath,
-        `${JSON.stringify(this.createAvatarManifestPayload(session, status), null, 2)}\n`,
-        { encoding: 'utf8', mode: 0o660 }
-      );
-      try {
-        await atomicReplaceFile(temporaryPath, manifestPath);
-      } finally {
-        await fsp.rm(temporaryPath, { force: true }).catch(() => {});
-      }
-      return manifestPath;
+      return writeJsonSidecar(manifestPath, this.createAvatarManifestPayload(session, status));
     });
     capture.manifestWriteChain = operation.catch(() => {});
     return operation;
@@ -6019,7 +5831,7 @@ try {
 
   pumpAvatarCaptureQueue(session) {
     const capture = this.ensureAvatarCaptureState(session);
-    if (!capture) return;
+    if (!capture || capture.closed) return;
     while (capture.active < RECORDED_AVATAR_CAPTURE_CONCURRENCY && capture.queue.length) {
       const request = capture.queue.shift();
       capture.active += 1;
@@ -6042,12 +5854,17 @@ try {
 
   queueRecordingAvatarCapture(session, event) {
     const capture = this.ensureAvatarCaptureState(session);
-    if (!capture || !event) return;
+    if (!capture || capture.closed || !event) return;
     const uid = Math.floor(Number(event.uid || 0));
     const avatarUrl = normalizeBiliAvatarUrl(event.avatarUrl);
     if (!avatarUrl && (!Number.isSafeInteger(uid) || uid <= 0)) return;
     const requestKey = avatarUrl || `uid:${uid}`;
     if (capture.knownKeys.has(requestKey)) return;
+    if (capture.queue.length >= RECORDED_AVATAR_MAX_PENDING) {
+      if (!capture.truncated) this.log('warn', '头像下载积压，已暂停追加新头像。弹幕和视频继续录制。');
+      capture.truncated = true;
+      return;
+    }
     capture.knownKeys.add(requestKey);
     capture.queue.push({ uid, avatarUrl, requestKey });
     this.pumpAvatarCaptureQueue(session);
@@ -6071,12 +5888,8 @@ try {
       avatarUrl = await this.lookupBiliAvatarForOverlay(uid).catch(() => '');
     }
 
-    const existing = Array.from(capture.entries.values()).find((entry) =>
-      avatarUrl
-        ? normalizeBiliAvatarUrl(entry.avatarUrl) === avatarUrl
-        : !normalizeBiliAvatarUrl(entry.avatarUrl) && Number(entry.uid || 0) === uid
-    );
-    if (existing) return;
+    const key = avatarUrl || request.requestKey;
+    if (capture.closed || capture.entries.has(key)) return;
 
     const entry = {
       uid,
@@ -6088,7 +5901,9 @@ try {
     if (avatarUrl) {
       try {
         const asset = await this.fetchAvatarImageAsset(avatarUrl);
+        if (capture.closed) return;
         await fsp.mkdir(capture.directory, { recursive: true, mode: 0o770 });
+        if (capture.closed) return;
         const extension = avatarImageExtension(asset.contentType) || '.img';
         const digest = crypto
           .createHash('sha256')
@@ -6097,10 +5912,10 @@ try {
           .slice(0, 24);
         const fileName = `uid-${uid > 0 ? uid : 'unknown'}-${digest}${extension}`;
         const filePath = path.join(capture.directory, fileName);
-        const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-        await fsp.writeFile(temporaryPath, asset.body, { mode: 0o660 });
+        const temporaryPath = temporaryMediaPath(filePath);
         try {
-          await atomicReplaceFile(temporaryPath, filePath);
+          await fsp.writeFile(temporaryPath, asset.body, { mode: 0o660, flag: 'wx' });
+          await atomicReplaceFile(temporaryPath, filePath, { isCancelled: () => capture.closed });
         } finally {
           await fsp.rm(temporaryPath, { force: true }).catch(() => {});
         }
@@ -6111,8 +5926,18 @@ try {
         capture.failures += 1;
       }
     }
-    capture.entries.set(avatarUrl || request.requestKey, entry);
-    await this.scheduleAvatarManifestWrite(session, session.finished ? 'completed' : 'recording');
+    if (capture.closed) return;
+    capture.entries.set(key, entry);
+    // Writing the entire growing manifest for each avatar caused quadratic
+    // I/O and occupied download slots. Coalesce bursts, then flush on close.
+    if (!session.finished && !capture.manifestTimer) {
+      capture.manifestTimer = setTimeout(() => {
+        this.scheduleAvatarManifestWrite(session).catch(error => {
+          this.log('warn', '写入录制头像清单失败：' + error.message);
+        });
+      }, RECORDED_AVATAR_MANIFEST_INTERVAL_MS);
+      capture.manifestTimer.unref?.();
+    }
   }
 
   async flushAvatarCapture(session) {
@@ -6124,6 +5949,9 @@ try {
       drained = await new Promise((resolve) => {
         const timer = setTimeout(() => {
           capture.idleWaiters.delete(waiter);
+          capture.closed = true;
+          capture.truncated = true;
+          capture.queue.length = 0;
           resolve(false);
         }, RECORDED_AVATAR_FLUSH_TIMEOUT_MS);
         const waiter = (result) => {
@@ -6133,7 +5961,13 @@ try {
         capture.idleWaiters.add(waiter);
       });
     }
-    await capture.manifestWriteChain.catch(() => {});
+    if (capture.manifestTimer && !session.finished) {
+      await this.scheduleAvatarManifestWrite(session);
+    } else {
+      clearTimeout(capture.manifestTimer);
+      capture.manifestTimer = null;
+      await capture.manifestWriteChain;
+    }
     return drained;
   }
 
@@ -6241,7 +6075,7 @@ try {
       options.avatarAssets ? Promise.resolve(options.avatarAssets) : this.getSceneAvatarAssets(normalized)
     ]);
     let graph = await buildSceneGraphJob(events, this.getSceneGraphOptions(normalized, { ...options, avatarAssets }), {
-      entry: String(process.env.BILI_RECORD_SERVER_ENTRY || '').trim() || path.join(APP_ROOT, 'src', 'server', 'index.cjs'),
+      entry: SERVER_ENTRY,
       singleExecutable: isSingleExecutableRuntime(), clipStart: options.clipStart, clipEnd: options.clipEnd,
       onChild: options.clipEnd !== undefined ? child => {
         this.exportProcess = child;
@@ -6310,14 +6144,27 @@ try {
   }
 
   async mergeAvatarManifests(segments, targetManifestPath, options = {}) {
+    const staged = await this.stageMergedAvatarManifest(segments, targetManifestPath, options);
+    if (!staged) return false;
+    try {
+      await publishMediaFiles([staged.file], { isCancelled: () => options.signal?.aborted });
+      return true;
+    } catch (error) {
+      await staged.discard();
+      throw error;
+    }
+  }
+
+  async stageMergedAvatarManifest(segments, targetManifestPath, options = {}) {
     const sourceManifests = [];
     for (const segment of segments || []) {
       options.signal?.throwIfAborted();
       const manifestPath = String(segment?.avatarManifestPath || deriveAvatarManifestPath(segment?.cleanPath || '')).trim();
       const manifest = await this.readAvatarManifestFile(manifestPath);
       if (manifest.present) sourceManifests.push(manifest);
+      else if (await isExistingFile(manifestPath)) throw new Error('源头像清单无法读取，已保留源文件。');
     }
-    if (!sourceManifests.length) return false;
+    if (!sourceManifests.length && !(await isExistingFile(targetManifestPath))) return null;
 
     const targetPath = path.resolve(String(targetManifestPath || '').trim());
     const targetDirectory = replaceExtension(targetPath, '');
@@ -6329,13 +6176,24 @@ try {
       if (!candidates.has(key)) candidates.set(key, []);
       candidates.get(key).push(entry);
     }
-    const captureComplete = sourceManifests.every(manifest => manifest.captureComplete === true);
+    const captureComplete = sourceManifests.length > 0 && sourceManifests.every(manifest => manifest.captureComplete === true);
     let totalBytes = 0, completed = 0;
     const total = candidates.size;
     options.onProgress?.({ completed, total, unit: 'items' });
-    await fsp.rm(targetDirectory, { recursive: true, force: true });
-    await fsp.mkdir(targetDirectory, { recursive: true, mode: 0o770 });
+    const temporaryPath = path.join(targetManifestDirectory, `.br2k-avatars-${crypto.randomUUID()}.tmp`);
+    const createdFiles = [];
+    const createdDirectory = await fsp.mkdir(targetDirectory, { recursive: true, mode: 0o770 });
+    // Never clear a published directory. Existing manifests and Scene
+    // graphs must remain readable throughout a retry, failure or cancel.
+    const discard = async () => {
+      await fsp.rm(temporaryPath, { force: true }).catch(() => {});
+      await runBounded(createdFiles, 4, file => fsp.unlink(file).catch(() => {}));
+      if (createdDirectory) await fsp.rmdir(targetDirectory).catch(() => {});
+    };
     try {
+      if (!(await fsp.lstat(targetDirectory)).isDirectory()) throw new Error('合并头像目录不是普通目录。');
+      const previous = await this.readAvatarManifestFile(targetPath);
+      const published = new Set(previous.entries.map(entry => entry.filePath));
       await runBounded([...candidates], 4, async ([key, sources]) => {
         options.signal?.throwIfAborted();
         const first = sources[0];
@@ -6346,8 +6204,20 @@ try {
           const stat = await fsp.stat(sourceEntry.filePath).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
           if (!stat?.isFile()) continue;
           const digest = crypto.createHash('sha256').update(`${sourceEntry.uid}|${sourceEntry.avatarUrl}|${sourceEntry.filePath}`).digest('hex').slice(0, 24);
-          const targetFile = path.join(targetDirectory, `uid-${sourceEntry.uid > 0 ? sourceEntry.uid : 'unknown'}-${digest}${path.extname(sourceEntry.filePath).toLowerCase() || '.img'}`);
-          await fsp.copyFile(sourceEntry.filePath, targetFile);
+          const filename = hash => `uid-${sourceEntry.uid > 0 ? sourceEntry.uid : 'unknown'}-${hash}${path.extname(sourceEntry.filePath).toLowerCase() || '.img'}`;
+          let targetFile = path.join(targetDirectory, filename(digest));
+          const existing = published.has(targetFile) ? await fsp.lstat(targetFile).catch(() => null) : null;
+          if (!existing?.isFile() || existing.size !== stat.size ||
+              await digestFile(targetFile) !== await digestFile(sourceEntry.filePath)) {
+            try {
+              await fsp.copyFile(sourceEntry.filePath, targetFile, fs.constants.COPYFILE_EXCL);
+            } catch (error) {
+              if (error.code !== 'EEXIST') throw error;
+              targetFile = path.join(targetDirectory, filename(crypto.randomBytes(12).toString('hex')));
+              await fsp.copyFile(sourceEntry.filePath, targetFile, fs.constants.COPYFILE_EXCL);
+            }
+            createdFiles.push(targetFile);
+          }
           Object.assign(mergedEntry, { uid: sourceEntry.uid, filePath: targetFile, status: 'captured', capturedAt: sourceEntry.capturedAt });
           totalBytes += stat.size;
           break;
@@ -6375,29 +6245,24 @@ try {
         entries,
         updatedAt: new Date().toISOString()
       };
-      const temporaryPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-      await fsp.writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o660 });
-      try {
-        await atomicReplaceFile(temporaryPath, targetPath);
-      } finally {
-        await fsp.rm(temporaryPath, { force: true }).catch(() => {});
-      }
-      return true;
+      await fsp.writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o660, flag: 'wx' });
+      options.signal?.throwIfAborted();
+      return { file: { temporaryPath, outputPath: targetPath }, discard };
     } catch (error) {
-      await fsp.rm(targetDirectory, { recursive: true, force: true }).catch(() => {});
-      await fsp.rm(targetPath, { force: true }).catch(() => {});
+      await discard();
       throw error;
     }
   }
 
   async startDanmakuCapture(room, session) {
+    if (this.draining || session.stopping || session.finished || this.recordingSessions.get(room.id) !== session) return;
     clearTimeout(session.danmakuReconnectTimer);
     session.danmakuReconnectTimer = null;
     const info = await this.fetchDanmuInfo(room.realRoomId);
     if (info.code !== 0) {
       throw createBiliError('弹幕服务器', info);
     }
-    if (session.finished || this.recordingSessions.get(room.id) !== session) {
+    if (this.draining || session.stopping || session.finished || this.recordingSessions.get(room.id) !== session) {
       return;
     }
     const client = new DanmakuClient({
@@ -6435,7 +6300,7 @@ try {
         if (this.shouldUpdateCurrentRecording(room, session)) {
           room.currentRecording.danmakuPopularity = popularity;
         }
-        this.emitState();
+        this.markRoomDirty(room.id);
       },
       onClose: (reason) => {
         if (!session.finished && !session.stopping && session.danmakuClient === client) {
@@ -6483,7 +6348,7 @@ try {
         this.updateLiveDiagnosticsFromSession(room, session);
       },
       onCommand: (command, receiveMeta = {}) => {
-        if (session.finished || this.recordingSessions.get(room.id) !== session) {
+        if (!session.drainingDanmaku && (session.finished || this.recordingSessions.get(room.id) !== session)) {
           return;
         }
         const commandType = danmakuCommandType(command);
@@ -6493,7 +6358,7 @@ try {
           room.currentRecording.rawDanmakuCount = session.rawDanmakuCount;
           room.currentRecording.danmakuCommandCounts = { ...session.danmakuCommandCounts };
         }
-        const receivedMono = Number(receiveMeta.receivedMono || monotonicNowMs());
+        const receivedMono = Number(receiveMeta.receivedMono ?? monotonicNowMs());
         const event = normalizeDanmakuEvent(command, {
           receivedAt: Number(receiveMeta.receivedAt || Date.now()),
           receivedMono,
@@ -6517,7 +6382,7 @@ try {
             if (session.ignoredCommandCount === 1) {
               this.log('info', `${roomLabel(room)} ${session.danmakuMessage}`);
             }
-            this.emitState();
+            this.markRoomDirty(room.id);
           }
           return;
         }
@@ -6595,7 +6460,7 @@ try {
         const now = Date.now();
         if (session.eventCount === 1 || now - session.lastEventEmitAt > 2000) {
           session.lastEventEmitAt = now;
-          this.emitState();
+          this.markRoomDirty(room.id);
         }
       }
     });
@@ -6643,7 +6508,7 @@ try {
       room.currentRecording.danmakuMessage = message;
     }
     this.log(level, `${roomLabel(room)} ${message}`);
-    this.emitState();
+    this.markRoomDirty(room.id);
   }
 
   armRecordingRotation(room, session) {
@@ -6652,6 +6517,7 @@ try {
       return;
     }
     session.rotateTimer = setTimeout(() => {
+      if (this.draining || session.finished || session.stopping || this.recordingSessions.get(room.id) !== session) return;
       this.rotateRecordingSegment(room.id).catch((error) => {
         this.log('error', `${roomLabel(room)} 分段切换失败：${error.message}`);
       });
@@ -6660,23 +6526,25 @@ try {
   }
 
   armNoMediaWatch(room, session) {
+    const active = () => !this.draining && !session.finished && !session.stopping && this.recordingSessions.get(room.id) === session;
     const check = async () => {
-      if (session.finished || session.stopping || this.recordingSessions.get(room.id) !== session) {
-        return;
-      }
+      if (!active()) return;
       const fileSize = await getFileSize(session.capturePath || session.cleanPath);
+      if (!active()) return;
       const now = Date.now();
       if (now - Number(session.lastDiskSafetyCheckAt || 0) >= 30000) {
         session.lastDiskSafetyCheckAt = now;
         try {
           await assertDiskSpace(session.capturePath || session.cleanPath);
         } catch (error) {
+          if (!active()) return;
           session.stopping = true;
           this.log('error', `${roomLabel(room)} ${error.message} 正在优雅停止当前录像。`);
           requestFfmpegStop(session.ffmpeg, { graceful: true, timeoutMs: 15000 });
           return;
         }
       }
+      if (!active()) return;
       if (fileSize > Number(session.lastMediaSize || 0) + MIN_MEDIA_GROWTH_BYTES) {
         session.lastMediaSize = fileSize;
         session.lastMediaGrowthAt = now;
@@ -6684,23 +6552,25 @@ try {
       // Stream-copy progress reports out_time but may omit frame entirely.
       // Confirm an actual video packet before marking the recording active.
       if (session.mediaClock && session.videoInfo && !session.firstVideoAt &&
-          fileSize >= MIN_PLAYABLE_BYTES && now - Number(session.firstVideoProbeAt || 0) >= 15_000) {
+          fileSize > 0 && now - Number(session.firstVideoProbeAt || 0) >= 15_000) {
         session.firstVideoProbeAt = now;
         const hasVideoPacket = await probeMediaFirstVideoPacket(this.ffmpegPath,
           session.capturePath || session.cleanPath, { timeoutMs: 8_000 }).catch(() => false);
-        if (hasVideoPacket && !session.finished && !session.stopping) {
+        if (!active()) return;
+        if (hasVideoPacket) {
           session.firstVideoAt = session.firstMediaProgressAt || now;
           this.maybeEnterRecordingState(room, session);
         }
       }
 
-      if (!session.mediaClock && now - Number(session.ffmpegSpawnAt || session.startedAt || now) >= NO_MEDIA_TIMEOUT_MS) {
+      if ((!session.mediaClock || !session.firstVideoAt) &&
+          now - Number(session.ffmpegSpawnAt || session.startedAt || now) >= NO_MEDIA_TIMEOUT_MS) {
         session.noMediaDetected = true;
         session.segmentReason = 'no-media-progress';
         this.recordStreamHealth(session.liveSessionId, session.stream, session.segmentReason);
         this.log(
           'error',
-          `${roomLabel(room)} 录制 ${Math.round(NO_MEDIA_TIMEOUT_MS / 1000)} 秒仍未产生可用媒体进度（当前 ${formatBytes(fileSize)}），正在重连直播流。`
+          `${roomLabel(room)} 录制 ${Math.round(NO_MEDIA_TIMEOUT_MS / 1000)} 秒仍未确认视频首帧与媒体进度（当前 ${formatBytes(fileSize)}），正在重连直播流。`
         );
         requestFfmpegStop(session.ffmpeg, { graceful: false, timeoutMs: 1500 });
         return;
@@ -6762,10 +6632,12 @@ try {
       return;
     }
     const previousStream = session.stream ? { ...session.stream } : null;
-    const nextStream = await this.resolvePlayStream(room, {
+    const nextStream = await this.resolvePlayStream({ ...room }, {
       purpose: '清晰度升级检查',
       liveSessionId: session.liveSessionId
     });
+    if (this.draining || session.finished || session.stopping || session.rotating ||
+        this.recordingSessions.get(room.id) !== session || room.liveStatus !== 1) return;
     if (!nextStream?.url || !previousStream?.url) {
       return;
     }
@@ -6800,7 +6672,7 @@ try {
       `${roomLabel(room)} 检测到更合适的直播流：qn ${currentQn || '未知'} -> ${nextStream.qn || '未知'}，正在切换到新文件。`
     );
     requestFfmpegStop(session.ffmpeg, { graceful: true, timeoutMs: 5000 });
-    this.emitState();
+    this.markRoomDirty(room.id);
   }
 
   async rotateRecordingSegment(roomId) {
@@ -6814,7 +6686,7 @@ try {
     this.transitionRecordingState(room, session, 'rotating');
     this.log('info', `${roomLabel(room)} 已达到 ${session.segmentMinutes} 分钟分段时长，正在切换到新文件。`);
     requestFfmpegStop(session.ffmpeg, { graceful: true, timeoutMs: 5000 });
-    this.emitState();
+    this.markRoomDirty(room.id);
     return this.getState();
   }
 
@@ -6824,17 +6696,15 @@ try {
     room.recordingManuallyStopped = room.liveStatus === 1;
     const session = this.recordingSessions.get(room.id);
     if (!session) {
-      this.reconnectPendingRooms.delete(room.id);
       if (this.recordingStartLocks.has(room.id)) {
         room.recordingState = 'completed';
         this.log('info', `${roomLabel(room)} 已取消等待中的录制启动。`);
-        this.emitState();
+        this.markRoomDirty(room.id);
       }
-      const retryTimer = this.streamStartRetryTimers.get(room.id);
-      if (retryTimer) clearTimeout(retryTimer);
-      this.streamStartRetryTimers.delete(room.id);
-      this.streamStartRetryRooms.delete(room.id);
+      const pending = this.clearStreamStartRetry(room.id);
       if (['waiting-stream', 'reconnecting'].includes(room.recordingState)) room.recordingState = 'completed';
+      if (pending) this.finishIdleRecordingGroup(room, pending);
+      this.markRoomDirty(room.id);
       return this.getState();
     }
     session.stopping = true;
@@ -6847,15 +6717,37 @@ try {
     session.danmakuClient?.close('手动停止');
     requestFfmpegStop(session.ffmpeg, { graceful: true, timeoutMs: 5000 });
     this.log('info', `${roomLabel(room)} 正在停止录制。`);
-    this.emitState();
+    this.markRoomDirty(room.id);
     return this.getState();
   }
 
   async finishRecording(roomId, session, code, signal) {
+    if (!session || session.finished) return;
     const room = this.rooms.get(roomId);
-    if (!room || !session || session.finished) {
-      return;
+    this.finalizingRecordings.add(session);
+    try {
+      await this.finalizeRecordingSession(roomId, session, code, signal);
+    } finally {
+      this.finalizingRecordings.delete(session);
+      // A failed sidecar flush or store write must not leave a stopped
+      // capture holding a disk slot or block all future starts for this room.
+      if (this.recordingSessions.get(roomId) === session) {
+        session.releaseMediaJob?.();
+        this.recordingSessions.delete(roomId);
+        const room = this.rooms.get(roomId);
+        if (room) {
+          room.recording = false;
+          room.recordingState = 'failed';
+          this.markRoomDirty(roomId);
+        }
+      }
     }
+    await this.finishIdleRecordingGroup(room, session);
+  }
+
+  async finalizeRecordingSession(roomId, session, code, signal) {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
     const wasActiveSession = this.recordingSessions.get(roomId) === session;
 
     clearTimeout(session.rotateTimer);
@@ -6864,6 +6756,8 @@ try {
     clearTimeout(session.danmakuReconnectTimer);
     clearTimeout(session.streamStableTimer);
     session.finished = true;
+    this.exportPreviewService.stopCapture(session);
+    session.drainingDanmaku = true;
     this.transitionRecordingState(room, session, 'finalizing');
     session.danmakuClient?.close('录制结束');
     if (wasActiveSession) {
@@ -6872,7 +6766,7 @@ try {
     const wallElapsedSec = Math.max(0, (Date.now() - session.startedAt) / 1000);
     const elapsedSec = this.getSessionMediaDurationSec(session);
     const shouldContinueSegment =
-      wasActiveSession &&
+      wasActiveSession && !this.draining &&
       (session.rotating || session.qualitySwitching || hasReachedSegmentLimit(session, elapsedSec)) &&
       !session.stopping;
     if (!shouldContinueSegment && wasActiveSession && !session.stopping) {
@@ -6885,14 +6779,31 @@ try {
       }
       this.recordStreamHealth(session.liveSessionId, session.stream, session.segmentReason);
     }
-    if (shouldContinueSegment) {
+    const shouldReconnectLiveStream = wasActiveSession && !shouldContinueSegment && !session.stopping &&
+      !this.draining && room.monitoring && room.liveStatus === 1 && !room.recordingManuallyStopped;
+    if (shouldContinueSegment || shouldReconnectLiveStream) {
       session.releaseMediaJob?.();
       this.recordingSessions.delete(roomId);
-      await this.startNextSegmentNow(room, session);
+      if (shouldContinueSegment) {
+        await this.startNextSegmentNow(room, session);
+      } else {
+        this.scheduleStreamRetry(room, {
+          ...this.nextSegmentOptions(session), streamReconnect: true,
+          streamReconnectAttempt: Math.min(10, Number(session.streamReconnectAttempt || 0) + 1)
+        }, { reconnect: true });
+      }
     }
     // Start the next capture before draining old sidecars/avatars. Shared
     // storage or avatar timeouts must not create a gap between video segments.
+    try {
+      await session.danmakuClient?.drain?.();
+    } catch (error) {
+      this.log('warn', `${roomLabel(room)} 收尾时处理剩余弹幕失败，继续保存录像：${error.message}`);
+    } finally {
+      session.drainingDanmaku = false;
+    }
     await Promise.all([
+      session.activeMetadataWrite,
       new Promise((resolve) => session.eventStream.end(resolve)),
       new Promise((resolve) => session.sceneStream ? session.sceneStream.end(resolve) : resolve())
     ]);
@@ -6909,11 +6820,11 @@ try {
     const discardStartupSegment = Boolean(session.discardStartupSegment);
     const validBeforeFinalize =
       !discardStartupSegment &&
-      isRecordingFileLikelyPlayable({
+      (isRecordingFileLikelyPlayable({
         fileSize: fileSizeBeforeFinalize,
         elapsedSec: wallElapsedSec,
         videoInfo: session.videoInfo
-      });
+      }) || (fileSizeBeforeFinalize > 0 && await probeMediaFirstVideoPacket(this.ffmpegPath, capturePath, { decode: true })));
     if (!validBeforeFinalize) {
       session.containerStage = 'failed';
       session.validReason = discardStartupSegment
@@ -6972,11 +6883,7 @@ try {
     const valid =
       !discardStartupSegment &&
       Boolean(mediaInfo.videoInfo) && Number(mediaInfo.durationSec) > 0 &&
-      isRecordingFileLikelyPlayable({
-        fileSize,
-        elapsedSec: wallElapsedSec,
-        videoInfo: session.videoInfo
-      }) &&
+      validBeforeFinalize && fileSize > 0 &&
       finalized;
     if (valid) {
       try {
@@ -7075,14 +6982,16 @@ try {
     session.state = finishedRecording.recordingState;
     if (this.shouldUpdateCurrentRecording(room, session)) {
       Object.assign(room.currentRecording, finishedRecording);
-      room.recordingState = session.state;
+      if (!this.hasRecordingIntent(room)) room.recordingState = session.state;
     }
     if (valid) {
       this.rememberRecording(room, finishedRecording);
       await this.writeRecordingMetadata(finishedRecording).catch((error) => {
         this.log('warn', `${roomLabel(room)} 写入轻量录像元数据失败，不影响录像文件：${error.message}`);
       });
-      await this.saveStore();
+      await this.saveStore().catch((error) => {
+        this.log('warn', `${roomLabel(room)} 保存录像列表失败，录像文件已保留：${error.message}`);
+      });
     } else {
       this.log(
         'error',
@@ -7108,19 +7017,23 @@ try {
         this.log('warn', `${roomLabel(room)} 有 ${cleanupResult.failedCount} 个临时录像 sidecar 未能删除。`);
       }
     }
-    const unexpectedStreamEnd = wasActiveSession && !session.stopping && !shouldContinueSegment;
-    const shouldReconnectLiveStream = unexpectedStreamEnd && room.monitoring && room.liveStatus === 1 && !room.recordingManuallyStopped;
-    if (shouldReconnectLiveStream) {
-      this.reconnectPendingRooms.add(roomId);
-      room.recordingState = 'reconnecting';
-    }
     if (this.recordingSessions.get(roomId) === session) {
       session.releaseMediaJob?.();
       this.recordingSessions.delete(roomId);
     }
     const elapsedText = formatDurationSeconds(elapsedSec);
 
-    if (shouldContinueSegment) {
+    if (!valid) {
+      if (this.settings.notifyRecordingEnded) {
+        this.notify('录制文件未通过检查', `${roomLabel(room)} ${session.validReason}`, 'recording.failed', {
+          roomId: room.id,
+          roomTitle: session.roomTitle || '',
+          anchor: session.anchor || '',
+          fileName: path.basename(session.cleanPath),
+          exitCode: code
+        });
+      }
+    } else if (shouldContinueSegment) {
       this.log(
         'success',
         `${roomLabel(room)} 分段文件完成：${path.basename(session.cleanPath)}，时长 ${elapsedText}，可烧录事件 ${session.eventCount} 条。`
@@ -7143,7 +7056,7 @@ try {
       this.log(
         'warn',
         `${roomLabel(room)} 直播流提前结束，已保存当前文件：${path.basename(session.cleanPath)}，时长 ${elapsedText}，可烧录事件 ${session.eventCount} 条。${
-          shouldReconnectLiveStream ? '正在尝试续录。' : ''
+          shouldReconnectLiveStream && this.hasRecordingIntent(room) ? '正在尝试续录。' : ''
         }`
       );
     } else {
@@ -7159,78 +7072,38 @@ try {
       }
     }
 
-    this.emitState();
+    this.markRoomDirty(room.id);
 
-    if (shouldContinueSegment) {
-      this.scheduleQueuedUpdateCheck();
-    } else if (shouldReconnectLiveStream) {
-      const reconnectAttempt = Math.min(10, Number(session.streamReconnectAttempt || 0) + 1);
-      const reconnectDelayMs = Math.min(30000, 1200 * 2 ** Math.min(reconnectAttempt - 1, 5)) + Math.floor(Math.random() * 500);
-      const reconnectCancellationVersion = Number(room.recordingStartCancellationVersion || 0);
-      this.log('warn', `${roomLabel(room)} 将在 ${(reconnectDelayMs / 1000).toFixed(1)} 秒后进行第 ${reconnectAttempt} 次视频断流续录。`);
-      setTimeout(() => {
-        const currentRoom = this.rooms.get(roomId);
-        if (!currentRoom || !currentRoom.monitoring || currentRoom.recordingManuallyStopped ||
-            Number(currentRoom.recordingStartCancellationVersion || 0) !== reconnectCancellationVersion) {
-          this.reconnectPendingRooms.delete(roomId);
-          if (currentRoom) {
-            this.finalizeReconnectGroup(currentRoom, session.mergeGroup, valid ? finishedRecording : null).catch((mergeError) => {
-              this.log('error', `${roomLabel(currentRoom)} 续录片段合并失败：${mergeError.message}`);
-            });
-          }
-          this.emitState();
-          return;
-        }
-        if (this.hasActiveRecordingSession(currentRoom)) {
-          this.reconnectPendingRooms.delete(roomId);
-          this.emitState();
-          return;
-        }
-        this.startRecording(roomId, true, {
-          streamReconnect: true,
-          streamReconnectAttempt: reconnectAttempt,
-          liveSessionId: session.liveSessionId,
-          diagnosticsPath: session.diagnosticsPath,
-          segmentReason: session.segmentReason || 'stream-eof',
-          lastStreamSwitchMono: session.lastStreamSwitchMono,
-          silentNotify: true,
-          outputDir: session.outputDir,
-          outputContainer: session.outputContainer,
-          segmentMinutes: session.segmentMinutes,
-          segmentDurationSec: session.segmentDurationSec,
-          mergeGroup: session.mergeGroup,
-          mergeSequence: Number(session.mergeSequence || 0) + 1,
-          mergeOutputPath: session.mergeOutputPath
-        })
-          .then(async () => {
-            this.reconnectPendingRooms.delete(roomId);
-            if (!currentRoom.recording) {
-              await this.finalizeReconnectGroup(currentRoom, session.mergeGroup, valid ? finishedRecording : null);
-            }
-          })
-          .catch((error) => {
-            this.reconnectPendingRooms.delete(roomId);
-            this.log('error', `${roomLabel(currentRoom)} 直播流续录失败：${error.message}`);
-            this.finalizeReconnectGroup(currentRoom, session.mergeGroup, valid ? finishedRecording : null).catch((mergeError) => {
-              this.log('error', `${roomLabel(currentRoom)} 续录片段合并失败：${mergeError.message}`);
-            });
-          })
-          .finally(() => {
-            this.emitState();
-          });
-      }, reconnectDelayMs);
-    } else {
-      await this.finalizeReconnectGroup(room, session.mergeGroup, valid ? finishedRecording : null);
-    }
+    if (shouldContinueSegment) this.scheduleQueuedUpdateCheck();
   }
 
-  async startNextSegmentNow(room, session) {
-    const roomId = room.id;
-    const nextOptions = {
-      segmentContinue: true,
+  // A fast reconnect can finish before the previous segment has been
+  // remuxed. Only the last writer or cancelled retry may close this group.
+  async finishIdleRecordingGroup(room, { liveSessionId, mergeGroup }) {
+    if (!room || !mergeGroup || !liveSessionId || this.draining || this.removingRoomIds.has(room.id) ||
+        this.rooms.get(room.id) !== room) return;
+    if (this.recordingSessions.get(room.id)?.liveSessionId === liveSessionId ||
+        this.recordingStartLocks.get(room.id)?.liveSessionId === liveSessionId ||
+        this.streamStartRetryTimers.get(room.id)?.options.liveSessionId === liveSessionId ||
+        [...this.finalizingRecordings].some(session => session.liveSessionId === liveSessionId)) return;
+    const latest = this.recordings
+      .filter(item => item.roomId === room.id && item.liveSessionId === liveSessionId &&
+        item.mergeGroup === mergeGroup && !item.mergedFrom?.length && item.valid !== false)
+      .sort((a, b) => b.mergeSequence - a.mergeSequence || b.startedAt - a.startedAt)[0];
+    if (!latest) {
+      this.liveDanmakuDedupers.delete(liveSessionId);
+      this.liveStreamHealth.delete(liveSessionId);
+      this.liveDiagnostics.delete(liveSessionId);
+      return;
+    }
+    await this.finalizeReconnectGroup(room, mergeGroup, latest).catch(error => {
+      this.log('error', `${roomLabel(room)} 续录片段合并失败：${error.message}`);
+    });
+  }
+
+  nextSegmentOptions(session) {
+    return {
       silentNotify: true,
-      stream: session.nextStream || undefined,
-      fallbackStream: session.stream,
       liveSessionId: session.liveSessionId,
       diagnosticsPath: session.diagnosticsPath,
       segmentReason: session.segmentReason || (session.qualitySwitching ? 'quality-upgrade' : 'duration-limit'),
@@ -7243,9 +7116,16 @@ try {
       mergeSequence: Number(session.mergeSequence || 0) + 1,
       mergeOutputPath: session.mergeOutputPath
     };
-    await this.startRecording(roomId, true, nextOptions).catch((error) => {
-      const currentRoom = this.rooms.get(roomId) || room;
-      this.log('error', `${roomLabel(currentRoom)} 分段继续录制失败：${error.message}`);
+  }
+
+  async startNextSegmentNow(room, session) {
+    await this.startRecording(room.id, true, {
+      ...this.nextSegmentOptions(session),
+      segmentContinue: true,
+      stream: session.nextStream || undefined,
+      fallbackStream: session.stream
+    }).catch((error) => {
+      this.log('error', `${roomLabel(room)} 分段继续录制失败：${error.message}`);
     });
   }
 
@@ -7272,7 +7152,7 @@ try {
         room.currentRecording.containerStage = session.containerStage;
         room.currentRecording.validReason = session.validReason;
       }
-      this.emitState();
+      this.markRoomDirty(room.id);
       await fsp.rm(tmpPath, { force: true });
       await runFfmpegJob(
         this.ffmpegPath,
@@ -7284,9 +7164,10 @@ try {
         }
       );
       const finalizedSize = await getFileSize(tmpPath);
-      if (finalizedSize >= MIN_PLAYABLE_BYTES) {
+      if (finalizedSize > 0) {
         const finalizedInfo = await probeMediaFileInfo(this.ffmpegPath, tmpPath);
-        if (!finalizedInfo.videoInfo || !(Number(finalizedInfo.durationSec) > 0)) {
+        if (!finalizedInfo.videoInfo || !(Number(finalizedInfo.durationSec) > 0) ||
+            !(await hasUsableVideoPayload(this.ffmpegPath, tmpPath, finalizedSize))) {
           throw new Error('MP4 封装结果没有可用视频流或有效时长。');
         }
         await atomicReplaceFile(tmpPath, session.cleanPath);
@@ -7342,19 +7223,23 @@ try {
     if (!item) {
       return;
     }
-    this.recordings = [item, ...this.recordings.filter((saved) => saved.cleanPath !== item.cleanPath)].slice(
+    const key = mediaPathKey(item.cleanPath);
+    this.recordings = [item, ...this.recordings.filter((saved) => mediaPathKey(saved.cleanPath) !== key)].slice(
       0,
       RECORDING_LIBRARY_LIMIT
     );
+    this.markRecordingsDirty();
   }
 
   async refreshRecordingLibrary(options = {}) {
-    if (this.recordingScanPromise) {
+    const root = mediaPathKey(this.settings.outputDir);
+    if (this.recordingScanPromise && this.recordingScanRoot === root) {
       await this.recordingScanPromise;
       return this.getState();
     }
     const scanPromise = this.performRecordingLibraryRefresh(options);
     this.recordingScanPromise = scanPromise;
+    this.recordingScanRoot = root;
     try {
       return await scanPromise;
     } finally {
@@ -7365,26 +7250,44 @@ try {
   }
 
   async performRecordingLibraryRefresh(options = {}) {
-    const outputProbe = await this.probePathAvailability(this.settings.outputDir);
+    const outputDir = this.settings.outputDir;
+    const original = new Map(this.recordings.map(row => [mediaPathKey(row.cleanPath), row]));
+    const outputProbe = await this.probePathAvailability(outputDir);
+    if (outputDir !== this.settings.outputDir || this.draining) return this.getState();
     if (outputProbe.kind !== 'directory') {
       if (!options.silent) {
         const reason = outputProbe.kind === 'timeout' ? '检测超时或盘符已断开' : '目录不存在或不可用';
         this.log('warn', `录像库未扫描：保存目录${reason}，已保留现有录像列表。${this.settings.outputDir}`);
-        this.emitState();
       }
       return this.getState();
     }
-    const discovered = await discoverRecordingFiles(this.settings.outputDir, {
+    const unreadable = new Set();
+    const activePaths = new Set([...this.recordingSessions.values(), ...this.finalizingRecordings]
+      .filter(session => session.cleanPath).map(session => mediaPathKey(session.cleanPath)));
+    const discovered = await discoverRecordingFiles(outputDir, {
       ffmpegPath: this.ffmpegPath,
       segmentDurationSec: this.getSegmentDurationSec(),
       limit: RECORDING_LIBRARY_LIMIT,
-      concurrency: 4
+      concurrency: 4,
+      exclude: file => activePaths.has(mediaPathKey(file)) || this.manualCleanupSourcePaths.has(mediaPathKey(file)),
+      onUnreadable: file => unreadable.add(mediaPathKey(file))
     });
-    const existing = new Map(this.recordings.map((recording) => [path.resolve(recording.cleanPath).toLowerCase(), recording]));
+    if (outputDir !== this.settings.outputDir || this.draining) return this.getState();
+    if (unreadable.size) this.log('warn', `扫描时有 ${unreadable.size} 个路径不可读，已保留受影响的录像记录。`);
+    const existing = new Map(this.recordings.map((recording) => [mediaPathKey(recording.cleanPath), recording]));
+    // A slow NAS scan can overlap a completed recording or a confirmed
+    // deletion. Prefer newer changes over the scan's earlier directory view.
     const nextRecordings = [];
+    for (const [key, current] of existing) {
+      if (!this.isPathInRecordingLibrary(current.cleanPath)) continue;
+      if (original.get(key) !== current || activePaths.has(key) ||
+          [...unreadable].some(file => key === file || key.startsWith(file + path.sep))) nextRecordings.push(current);
+    }
+    const retained = new Set(nextRecordings.map(row => mediaPathKey(row.cleanPath)));
     for (const recording of discovered) {
-      const key = path.resolve(recording.cleanPath).toLowerCase();
+      const key = mediaPathKey(recording.cleanPath);
       const current = existing.get(key);
+      if (retained.has(key) || (original.has(key) && !current) || this.manualCleanupSourcePaths.has(key)) continue;
       const normalized = this.normalizeRecording({
         ...(current || {}),
         ...recording,
@@ -7398,15 +7301,16 @@ try {
         nextRecordings.push(normalized);
       }
     }
-    const nextKeys = new Set(nextRecordings.map((recording) => path.resolve(recording.cleanPath).toLowerCase()));
+    const nextKeys = new Set(nextRecordings.map((recording) => mediaPathKey(recording.cleanPath)));
     const removedCount = this.recordings.filter(
-      (recording) => recording.cleanPath && !nextKeys.has(path.resolve(recording.cleanPath).toLowerCase())
+      (recording) => recording.cleanPath && !nextKeys.has(mediaPathKey(recording.cleanPath))
     ).length;
     this.recordings = nextRecordings
       .filter(Boolean)
       .sort((a, b) => Number(b.startedAt || 0) - Number(a.startedAt || 0))
       .slice(0, RECORDING_LIBRARY_LIMIT);
     await this.saveStore();
+    this.markRecordingsDirty();
     if (!options.silent) {
       const validCount = this.recordings.filter((recording) => recording.valid !== false).length;
       const removedText = removedCount > 0 ? `，已移除 ${removedCount} 个失效记录` : '';
@@ -7414,7 +7318,6 @@ try {
         discovered.length > 0 ? 'success' : 'warn',
         `录像库已刷新，找到 ${discovered.length} 个源文件，可用 ${validCount} 个${removedText}。`
       );
-      this.emitState();
     }
     return this.getState();
   }
@@ -7514,7 +7417,7 @@ try {
       if (preferredGroup && candidate.mergeGroup !== preferredGroup) continue;
       if (await isExistingFile(outputPath)) {
         const outputInfo = await probeMediaFileInfo(this.ffmpegPath, outputPath, { timeoutMs: 15_000 }).catch(() => null);
-        if (outputInfo?.videoInfo && (await getFileSize(outputPath)) >= 32 * 1024) continue;
+        if (outputInfo?.videoInfo && await hasUsableVideoPayload(this.ffmpegPath, outputPath)) continue;
       }
       const exists = await Promise.all(candidate.segments.map((segment) => isExistingFile(segment.cleanPath)));
       if (!exists.every(Boolean)) continue;
@@ -7537,6 +7440,7 @@ try {
       this.mergeCancelRequests.has(this.getMergeRetryKey(room.id, groupId)) ||
       isFfmpegMemoryPressureError(error) ||
       error?.code === 'MERGE_SEGMENT_UNDECODABLE' ||
+      error?.code === 'BR2K_MEDIA_SOURCE_CHANGED' ||
       error?.code === 'BR2K_DISK_SPACE_INSUFFICIENT' ||
       error?.code === 'BR2K_NATIVE_RUNTIME_FAILED_AFTER_COMMIT' ||
       error?.code === 'ENOSPC' ||
@@ -8036,8 +7940,6 @@ try {
         sourcePaths: segments.map(row => row.cleanPath), parts }, null, 2));
       await atomicReplaceFile(temporary, file);
     };
-    const snapshots = manualOptions?.deleteSources ? await Promise.all(plan.groups.map(group => group.action === 'merge'
-      ? snapshotManualMergeArtifacts(group.indices.map(index => segments[index]), row => this.manualMergeArtifacts(row)) : null)) : [];
     await saveManifest('running');
     this.log('info', `${roomLabel(room)} 按时间顺序分为 ${plan.groups.length} 组；连续同规格才合并，单段或段内参数变化独立保留。分组目录：${directory}`);
     try {
@@ -8075,20 +7977,24 @@ try {
       await saveManifest('completed');
       await this.saveStore();
       if (manualOptions?.deleteSources && !stopped()) {
-        for (let index = 0; index < plan.groups.length; index++) {
-          const group = plan.groups[index]; if (group.action !== 'merge') continue;
-          const sources = group.indices.map(i => segments[i]);
-          await deleteManualMergeSources({ root: this.settings.outputDir, outputPath: outputs[index].cleanPath,
-            segments: sources, expected: manualOptions.sourceFingerprints, artifactSnapshot: snapshots[index],
-            isBusy: source => [...this.recordingSessions.values(), ...this.exportQueue, ...this.burnQueue,
-              this.activeExportQueueItem, this.activeBurnQueueItem, this.exportPreview, this.exportProgress?.status === 'running' ? this.exportProgress : null]
-              .some(row => row && JSON.stringify(row).includes(JSON.stringify(source).slice(1, -1))),
-            onValidated: () => { if (stopped()) throw new Error('合并已取消，源文件保留。'); if (room.mergeProgress) room.mergeProgress.cleanupStarted = true; },
-            artifacts: row => this.manualMergeArtifacts(row) });
-          const deleted = new Set(sources.map(row => row.cleanPath));
-          this.recordings = this.recordings.filter(row => !deleted.has(row.cleanPath));
+        const mergedGroups = plan.groups.filter(group => group.action === 'merge');
+        const sources = mergedGroups.flatMap(group => group.indices.map(index => segments[index]));
+        const outputPaths = outputs.filter((_output, index) => plan.groups[index].action === 'merge').map(row => row.cleanPath);
+        if (sources.length) {
+          // Retained singletons receive fresh metadata and are never part of
+          // this deletion. Keep the original, pre-merge snapshot for all others.
+          const retainedPaths = new Set(plan.groups.filter(group => group.action === 'keep')
+            .flatMap(group => this.manualMergeArtifacts(segments[group.indices[0]])).map(file => path.resolve(file)));
+          const snapshot = Object.fromEntries(Object.entries(manualOptions.artifactSnapshot).filter(([file]) =>
+            !retainedPaths.has(file) && !retainedPaths.has(path.dirname(file))));
+          await this.deleteVerifiedMergeSources(sources, outputPaths, manualOptions.sourceFingerprints, snapshot, () => {
+            if (stopped()) throw new Error('合并已取消，源文件保留。');
+            if (room.mergeProgress) room.mergeProgress.cleanupStarted = true;
+          });
+          const deleted = new Set(sources.map(row => mediaPathKey(row.cleanPath)));
+          this.recordings = this.recordings.filter(row => !deleted.has(mediaPathKey(row.cleanPath)));
+          await this.saveStore();
         }
-        await this.saveStore();
       }
       const progress = room.mergeProgress || parentProgress;
       progress.manual = Boolean(manualOptions); progress.resolutionMode = 'groups';
@@ -8147,17 +8053,19 @@ try {
 
     const outputPath = manualOptions?.outputPath || this.getReconnectMergeOutputPath(allSegments, segments);
     const container = getContainerFromPath(outputPath);
-    let tmpPath = replaceExtension(outputPath, `.tmp.${container}`);
-    let concatPath = replaceExtension(outputPath, '.concat.txt');
+    let tmpPath = temporaryMediaPath(outputPath);
+    let concatPath = temporaryMediaPath(outputPath, '.concat.txt');
     let preserveMergedOutput = false;
     let mergePublishDirectory = '';
+    let stagedAvatars = null;
     const danmakuPath = deriveSiblingPath(outputPath, 'danmaku', 'jsonl');
     const avatarManifestPath = deriveAvatarManifestPath(outputPath);
     const sceneCachePath = deriveSceneCachePath(outputPath);
     const scenePath = deriveSceneGraphPath(outputPath);
     const cssPath = deriveSiblingPath(outputPath, 'danmaku', 'css');
-    const danmakuTmpPath = `${danmakuPath}.${process.pid}.tmp`;
-    const cssTmpPath = `${cssPath}.${process.pid}.tmp`;
+    const publicationId = crypto.randomUUID();
+    const danmakuTmpPath = path.join(path.dirname(outputPath), `.br2k-${publicationId}.jsonl.tmp`);
+    const cssTmpPath = path.join(path.dirname(outputPath), `.br2k-${publicationId}.css.tmp`);
     const assPath = deriveSiblingPath(outputPath, 'danmaku', 'ass');
     const burnedPath = deriveBurnedPath(outputPath, this.settings.burnOverlayMode);
     const fallbackMergeDurationSec = segments.reduce((sum, segment) => sum + Number(segment.durationSec || 0), 0);
@@ -8363,8 +8271,20 @@ try {
       progress.codec = mergeEncoderPlan.preferred;
       progress.codecKind = mergeEncoderPlan.preferred.includes('libx') ? 'software' : 'hardware';
       progress.encoderBackend = this.getEncoderBackendLabel(this.getBurnCodecInfo(mergeEncoderPlan.preferred));
-      const segmentFileSizes = await Promise.all(segments.map((segment) => getFileSize(segment.cleanPath)));
+      const sourceSnapshots = await Promise.all(segments.map(async segment =>
+        mediaSourceSnapshot(segment.cleanPath, await fsp.stat(segment.cleanPath))));
+      const segmentFileSizes = sourceSnapshots.map(source => source.size);
       const sourceBytes = segmentFileSizes.reduce((sum, fileSize) => sum + Number(fileSize || 0), 0);
+      // Use the same concat clock for the pictures and their events. Desktop
+      // bundles may have only FFmpeg's hundredth-second duration; use the
+      // measured presentation endpoint to recover sub-centisecond precision.
+      let concatDurations = segmentMediaInfos.map((media, index) => {
+        const timing = segmentTimelineInfos[index];
+        const duration = Number(media.durationSec || 0);
+        const lastPacket = Math.max(Number(timing.videoPresentationDurationSec || 0), Number(timing.audioDurationSec || 0));
+        return lastPacket > 0 && (!duration || Math.abs(lastPacket - duration) <= 0.005)
+          ? lastPacket : duration || getSegmentDurationForMerge(segments[index]);
+      });
       const targetPixels = Number(targetVideoInfo.width || 0) * Number(targetVideoInfo.height || 0);
       const normalizedBytesEstimate = segmentMediaInfos.reduce((sum, mediaInfo, index) => {
         const sourcePixels = Number(mediaInfo?.videoInfo?.width || 0) * Number(mediaInfo?.videoInfo?.height || 0);
@@ -8961,7 +8881,8 @@ try {
           room.mergeProgress.updatedAt = Date.now();
           this.markRoomDirty(room.id);
         }
-        await writeConcatFile(concatPath, normalizedPaths, { durations: normalizedDurations });
+        concatDurations = normalizedDurations;
+        await writeConcatFile(concatPath, normalizedPaths, { durations: concatDurations });
         await fsp.rm(tmpPath, { force: true });
         await runMergeFfmpeg(
           createConcatCopyArgs({
@@ -9047,7 +8968,7 @@ try {
       if (requiresTranscode) {
         await runSafeTranscode();
       } else {
-        await writeConcatFile(concatPath, segments.map((segment) => segment.cleanPath));
+        await writeConcatFile(concatPath, segments.map((segment) => segment.cleanPath), { durations: concatDurations });
         try {
           await runMergeFfmpeg(
             createConcatCopyArgs({ concatPath, outputPath: tmpPath, container, streamCodec: targetVideoInfo.codec, moovReserveBytes }),
@@ -9154,7 +9075,7 @@ try {
         throw error;
       }
       await this.runMergePreparationStage(room, progress, '正在合并弹幕记录', (options) =>
-        mergeDanmakuFiles(segments, danmakuTmpPath, options));
+        mergeDanmakuFiles(segments, danmakuTmpPath, { ...options, durations: concatDurations }));
       await this.runMergePreparationStage(room, progress, '正在整理弹幕样式', async () => {
         await copyFirstExistingFile(
           segments.map((segment) => segment.cssPath).filter(Boolean),
@@ -9164,18 +9085,25 @@ try {
         await Promise.all([fsp.stat(danmakuTmpPath), fsp.stat(cssTmpPath)]);
       });
       let sidecarsComplete = true;
-      await this.runMergePreparationStage(room, progress, '正在合并头像文件', (options) =>
-        this.mergeAvatarManifests(segments, avatarManifestPath, options).catch((error) => {
+      await this.runMergePreparationStage(room, progress, '正在合并头像文件', async (options) => {
+        stagedAvatars = await this.stageMergedAvatarManifest(segments, avatarManifestPath, options).catch((error) => {
           if (options.signal.aborted || ['MEDIA_JOB_CANCELLED', 'MERGE_PREEMPTED'].includes(error.code)) throw error;
           sidecarsComplete = false;
           this.log('warn', `${roomLabel(room)} 合并头像记录失败，后续烧录将使用兼容回退：${error.message}`);
-        }));
+        });
+      });
       try {
         progress.stageProgress = null;
         progress.phasePercent = null;
         this.setMergeProgressStage(room, progress, '正在写入录像目录，保留源文件');
         if (isStopped()) throw new Error('合并已停止');
-        await atomicReplaceFile(tmpPath, outputPath, { isCancelled: () => isStopped() });
+        await publishMediaFiles([
+          { temporaryPath: danmakuTmpPath, outputPath: danmakuPath },
+          { temporaryPath: cssTmpPath, outputPath: cssPath },
+          ...(stagedAvatars ? [stagedAvatars.file] : []),
+          { temporaryPath: tmpPath, outputPath }
+        ], { isCancelled: isStopped, sources: sourceSnapshots });
+        stagedAvatars = null;
       } catch (error) {
         if (mergePublishDirectory && !isStopped()) {
           preserveMergedOutput = true;
@@ -9183,8 +9111,6 @@ try {
         }
         throw error;
       }
-      await atomicReplaceFile(danmakuTmpPath, danmakuPath);
-      await atomicReplaceFile(cssTmpPath, cssPath);
       await fsp.rm(concatPath, { force: true });
 
       const cleanupId = crypto.randomUUID();
@@ -9269,12 +9195,12 @@ try {
         mergedRecording.sceneStatus = 'degraded';
         this.log('warn', roomLabel(room) + ' 合并录像 Scene Graph 收尾失败；原始分段和合并 JSONL 均已保留：' + error.message);
       }
-      const outputPathKey = path.resolve(outputPath).toLowerCase();
-      const segmentPathKeys = new Set(segments.map((segment) => path.resolve(segment.cleanPath).toLowerCase()));
+      const outputPathKey = mediaPathKey(outputPath);
+      const segmentPathKeys = new Set(segments.map((segment) => mediaPathKey(segment.cleanPath)));
       this.recordings = [
         mergedRecording,
         ...this.recordings.filter((recording) => {
-          const recordingKey = path.resolve(recording.cleanPath).toLowerCase();
+          const recordingKey = mediaPathKey(recording.cleanPath);
           return recordingKey !== outputPathKey && (manualOptions || !segmentPathKeys.has(recordingKey));
         })
       ].slice(0, RECORDING_LIBRARY_LIMIT);
@@ -9300,23 +9226,13 @@ try {
       if (manualOptions?.deleteSources && !isStopped()) {
         if (metadataSaved && sidecarsComplete && mergedRecording.sceneStatus === 'ready' && mergedRecording.valid !== false) {
           try {
-            const busy = source => {
-              const rows = [...this.recordingSessions.values(), ...this.exportQueue, ...this.burnQueue,
-                this.activeExportQueueItem, this.activeBurnQueueItem, this.exportPreview,
-                this.exportProgress?.status === 'running' ? this.exportProgress : null];
-              return rows.some(row => row && JSON.stringify(row).includes(JSON.stringify(source).slice(1, -1)));
-            };
-            const deleted = await deleteManualMergeSources({ root: this.settings.outputDir, outputPath,
-              segments, expected: manualOptions.sourceFingerprints, artifactSnapshot: manualOptions.artifactSnapshot, isBusy: busy,
-              onValidated: () => {
+            const deleted = await this.deleteVerifiedMergeSources(segments, [outputPath],
+              manualOptions.sourceFingerprints, manualOptions.artifactSnapshot, () => {
                 if (isStopped()) throw new Error('合并已取消，源文件保留。');
                 progress.cleanupStarted = true;
-                this.manualCleanupSourcePaths ||= new Set();
-                for (const segment of segments) this.manualCleanupSourcePaths.add(path.resolve(segment.cleanPath));
                 this.setMergeProgressStage(room, progress, '合并已验收，正在清理所选源文件');
-              },
-              artifacts: segment => this.manualMergeArtifacts(segment) });
-            this.recordings = this.recordings.filter(row => !segmentPathKeys.has(path.resolve(row.cleanPath).toLowerCase()));
+              });
+            this.recordings = this.recordings.filter(row => !segmentPathKeys.has(mediaPathKey(row.cleanPath)));
             await this.saveStore();
             progress.deletedSourceCount = segments.length;
             progress.deletedArtifactCount = deleted;
@@ -9326,7 +9242,6 @@ try {
             progress.cleanupError = error.message;
             this.log('warn', `合并成片已保留，源文件清理未完成：${error.message}`);
           }
-          finally { for (const segment of segments) this.manualCleanupSourcePaths?.delete(path.resolve(segment.cleanPath)); }
         } else {
           progress.cleanupError = '合并配套文件或元数据未完整保存';
           this.log('warn', '合并配套文件或元数据未完整保存，已保留全部源文件。');
@@ -9388,6 +9303,7 @@ try {
       mergeLease?.release();
       this.mergeProcesses.delete(room.id);
       this.mergePreemptRequests.delete(mergeKey);
+      await stagedAvatars?.discard();
       await fsp.rm(concatPath, { force: true }).catch(() => {});
       if (!preserveMergedOutput) await fsp.rm(tmpPath, { force: true }).catch(() => {});
       await fsp.rm(danmakuTmpPath, { force: true }).catch(() => {});
@@ -9402,7 +9318,6 @@ try {
     if (!cleanPath) return '';
     const stat = await fsp.stat(cleanPath);
     const metadataPath = `${cleanPath}.metadata.json`;
-    const temporaryPath = `${metadataPath}.${process.pid}.tmp`;
     const metadataDirectory = path.dirname(path.resolve(cleanPath));
     const libraryRoot = path.resolve(this.settings.outputDir);
     const sourceScope = isPathInsideDirectory(metadataDirectory, libraryRoot)
@@ -9439,6 +9354,10 @@ try {
       danmakuDurationSec: Number(recording.danmakuDurationSec || 0),
       eventCount: Number(recording.eventCount || 0),
       sceneEventCount: Number(recording.sceneEventCount || 0),
+      capturedDanmakuCount: Number(recording.capturedDanmakuCount ?? recording.eventCount ?? 0),
+      rawDanmakuCount: Number(recording.rawDanmakuCount || 0),
+      ignoredDanmakuCount: Number(recording.ignoredDanmakuCount || 0),
+      danmakuCommandCounts: normalizeCommandCounts(recording.danmakuCommandCounts),
       videoInfo: recording.videoInfo || null,
       resolutionMerge: recording.resolutionMerge || null,
       liveSessionId: String(recording.liveSessionId || ''),
@@ -9464,15 +9383,12 @@ try {
       recovery: recording.recovery || null,
       updatedAt: new Date().toISOString()
     };
-    await fsp.writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o660 });
-    await atomicReplaceFile(temporaryPath, metadataPath);
-    return metadataPath;
+    return writeJsonSidecar(metadataPath, payload);
   }
 
   async writeActiveSegmentMetadata(room, session) {
     if (!session?.cleanPath) return '';
     const metadataPath = `${session.cleanPath}.metadata.json`;
-    const temporaryPath = `${metadataPath}.${process.pid}.${Date.now()}.tmp`;
     const payload = {
       schemaVersion: 2,
       createdByVersion: APP_VERSION,
@@ -9499,9 +9415,7 @@ try {
       streamMetadata: session.streamMetadata || null,
       updatedAt: new Date().toISOString()
     };
-    await fsp.writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o660 });
-    await atomicReplaceFile(temporaryPath, metadataPath);
-    return metadataPath;
+    return writeJsonSidecar(metadataPath, payload);
   }
 
   async cleanupEmptyCaptureArtifacts(session, options = {}) {
@@ -9510,7 +9424,7 @@ try {
     if (!cleanPath || !capturePath) {
       return { deletedCount: 0, failedCount: 0 };
     }
-    const captureStat = await fsp.stat(capturePath).catch(() => null);
+    const captureStat = await fsp.lstat(capturePath).catch(() => null);
     if (!captureStat?.isFile() || (!options.force && Number(captureStat.size || 0) !== 0)) {
       return { deletedCount: 0, failedCount: 0 };
     }
@@ -9519,30 +9433,48 @@ try {
     const normalizedCleanPath = path.resolve(cleanPath);
     const normalizedCapturePath = path.resolve(capturePath);
     if (
+      !/\.clean\.(?:mp4|mkv)$/i.test(normalizedCleanPath) ||
+      (normalizedCapturePath !== normalizedCleanPath && normalizedCapturePath !== deriveCapturePath(normalizedCleanPath)) ||
       !isPathInsideDirectory(normalizedCleanPath, outputDir) ||
       !isPathInsideDirectory(normalizedCapturePath, outputDir)
     ) {
       return { deletedCount: 0, failedCount: 0 };
     }
 
-    const cleanStat =
-      normalizedCleanPath === normalizedCapturePath ? captureStat : await fsp.stat(normalizedCleanPath).catch(() => null);
-    const hasSeparateCleanMedia =
-      normalizedCleanPath !== normalizedCapturePath && cleanStat?.isFile() && Number(cleanStat.size || 0) > 0;
+    const cleanStat = normalizedCleanPath === normalizedCapturePath ? captureStat
+      : await fsp.lstat(normalizedCleanPath).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+    const otherContainer = replaceExtension(normalizedCleanPath, /\.mp4$/i.test(normalizedCleanPath) ? '.mkv' : '.mp4');
+    const hasSeparateCleanMedia = (normalizedCleanPath !== normalizedCapturePath && cleanStat) ||
+      await fsp.lstat(otherContainer).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+    // Only the capture and its own generated sidecars can be disposable.
+    // Metadata paths may be stale, and existing burned videos are independent
+    // outputs that an empty recording could never have generated.
+    const avatarDirectory = deriveAvatarDirectory(normalizedCleanPath);
+    const avatarManifest = deriveAvatarManifestPath(normalizedCleanPath);
+    const snapshots = [];
+    if (!hasSeparateCleanMedia && (await fsp.lstat(avatarDirectory).catch(() => null))?.isDirectory()) {
+      const manifest = await this.readAvatarManifestFile(avatarManifest);
+      for (const { filePath } of manifest.entries) {
+        if (!filePath || path.dirname(filePath) !== avatarDirectory) continue;
+        if (/^uid-(?:\d+|unknown)-[0-9a-f]{24}\.(?:jpg|png|webp|gif|img)$/i.test(path.basename(filePath))) {
+          snapshots.push(filePath);
+        }
+      }
+    }
     const artifactPaths = hasSeparateCleanMedia
       ? [normalizedCapturePath]
       : [
           normalizedCapturePath,
           normalizedCleanPath,
           `${normalizedCleanPath}.metadata.json`,
-          String(session?.avatarManifestPath || deriveAvatarManifestPath(normalizedCleanPath)),
-          String(session?.avatarDirectory || deriveAvatarDirectory(normalizedCleanPath)),
-          String(session?.danmakuPath || deriveSiblingPath(normalizedCleanPath, 'danmaku', 'jsonl')),
-          String(session?.cssPath || deriveSiblingPath(normalizedCleanPath, 'danmaku', 'css')),
-          String(session?.assPath || deriveSiblingPath(normalizedCleanPath, 'danmaku', 'ass')),
-          deriveSiblingPath(normalizedCleanPath, 'danmaku-only', 'ass'),
-          String(session?.burnedPath || deriveBurnedPath(normalizedCleanPath, 'danmaku-gift')),
-          deriveBurnedPath(normalizedCleanPath, 'danmaku')
+          avatarManifest,
+          ...snapshots,
+          avatarDirectory,
+          deriveSceneCachePath(normalizedCleanPath),
+          deriveSiblingPath(normalizedCleanPath, 'danmaku', 'jsonl'),
+          deriveSiblingPath(normalizedCleanPath, 'danmaku', 'css'),
+          deriveSiblingPath(normalizedCleanPath, 'danmaku', 'ass'),
+          deriveSiblingPath(normalizedCleanPath, 'danmaku-only', 'ass')
         ];
     const uniquePaths = [
       ...new Set(
@@ -9556,12 +9488,18 @@ try {
     let failedCount = 0;
     for (const filePath of uniquePaths) {
       if (!isPathInsideDirectory(filePath, outputDir)) continue;
-      const stat = await fsp.stat(filePath).catch(() => null);
-      if (!stat?.isFile() && !stat?.isDirectory()) continue;
+      const stat = await fsp.lstat(filePath).catch(() => null);
+      if (!stat?.isFile() && !(filePath === avatarDirectory && stat?.isDirectory())) continue;
+      if (filePath === normalizedCapturePath && (stat.dev !== captureStat.dev || stat.ino !== captureStat.ino ||
+          stat.size !== captureStat.size || stat.mtimeMs !== captureStat.mtimeMs)) break;
+      if (filePath === normalizedCleanPath && filePath !== normalizedCapturePath) continue;
       try {
-        await fsp.rm(filePath, { recursive: stat.isDirectory(), force: true });
+        if (stat.isDirectory()) await fsp.rmdir(filePath);
+        else await fsp.unlink(filePath);
         deletedCount += 1;
-      } catch {
+      } catch (error) {
+        if (stat.isDirectory() && error.code === 'ENOTEMPTY') continue;
+        if (filePath === normalizedCapturePath) return { deletedCount, failedCount: failedCount + 1 };
         failedCount += 1;
       }
     }
@@ -9598,33 +9536,29 @@ try {
     const recovered = [];
     const resumableRooms = new Map();
     for (const capturePath of captures) {
+      if (this.draining) break;
+      // Startup scans run concurrently with restored monitoring and segment
+      // rotation. Their new captures are not leftovers, even at zero bytes.
+      if ([...this.recordingSessions.values(), ...this.finalizingRecordings].some(session =>
+        session.capturePath && path.resolve(session.capturePath) === path.resolve(capturePath))) continue;
       const directory = path.dirname(capturePath);
       const fallbackCleanPath = capturePath.replace(/\.recording\.mkv$/i, '.clean.mp4');
       const metadataPath = `${fallbackCleanPath}.metadata.json`;
       const metadata = await fsp.readFile(metadataPath, 'utf8').then(JSON.parse).catch(() => null);
       if (metadata?.status && metadata.status !== 'recording') continue;
-      const declaredClean = String(metadata?.cleanPath || path.basename(fallbackCleanPath));
-      const cleanPath = path.resolve(directory, path.basename(declaredClean));
-      if (path.dirname(cleanPath) !== path.resolve(directory) || (await isExistingFile(cleanPath))) continue;
+      const cleanPath = fallbackCleanPath;
+      if ((metadata?.cleanPath && path.basename(String(metadata.cleanPath)) !== path.basename(cleanPath)) ||
+          (metadata?.capturePath && path.basename(String(metadata.capturePath)) !== path.basename(capturePath)) ||
+          (await isExistingFile(cleanPath))) continue;
       const captureSize = await getFileSize(capturePath);
       const declaredCapture = String(metadata?.capturePath || path.basename(capturePath));
       const metadataOwnsCapture =
         String(metadata?.status || '') === 'recording' &&
         path.basename(declaredCapture) === path.basename(capturePath);
       if (captureSize === 0 && metadataOwnsCapture) {
-        const danmakuPath = metadata?.danmakuPath
-          ? path.resolve(directory, path.basename(metadata.danmakuPath))
-          : deriveSiblingPath(cleanPath, 'danmaku', 'jsonl');
         const cleanupResult = await this.cleanupEmptyCaptureArtifacts({
           cleanPath,
           capturePath,
-          danmakuPath,
-          avatarManifestPath: metadata?.avatarManifestPath
-            ? path.resolve(directory, path.basename(metadata.avatarManifestPath))
-            : deriveAvatarManifestPath(cleanPath),
-          cssPath: deriveSiblingPath(cleanPath, 'danmaku', 'css'),
-          assPath: deriveSiblingPath(cleanPath, 'danmaku', 'ass'),
-          burnedPath: deriveBurnedPath(cleanPath, 'danmaku-gift'),
           outputDir: directory
         });
         if (cleanupResult.deletedCount > 0) {
@@ -9635,8 +9569,8 @@ try {
         }
         continue;
       }
-      if (captureSize < MIN_PLAYABLE_BYTES) {
-        this.log('warn', `发现未完成临时录像但文件过小，保留原文件待人工检查：${capturePath}`);
+      if (!(await hasUsableVideoPayload(this.ffmpegPath, capturePath, captureSize))) {
+        this.log('warn', `未完成临时录像没有可解码的视频帧，已保留原文件待检查：${capturePath}`);
         continue;
       }
       try {
@@ -9653,7 +9587,8 @@ try {
           () => {}
         );
         const recoveredInfo = await probeMediaFileInfo(this.ffmpegPath, tmpPath, { timeoutMs: 20_000 });
-        if (!recoveredInfo.videoInfo || (await getFileSize(tmpPath)) < MIN_PLAYABLE_BYTES) {
+        if (!recoveredInfo.videoInfo || !(Number(recoveredInfo.durationSec) > 0) ||
+            !(await hasUsableVideoPayload(this.ffmpegPath, tmpPath))) {
           throw new Error('恢复封装后没有可用视频流');
         }
         await atomicReplaceFile(tmpPath, cleanPath);
@@ -9732,6 +9667,7 @@ try {
       if (!room?.monitoring || !room.autoRecord || this.hasActiveRecordingSession(room)) continue;
       try {
         const live = await this.fetchRoomLiveStatus(room.id);
+        if (this.draining || this.rooms.get(room.id) !== room || !room.monitoring || !room.autoRecord || this.isRoomRecording(room)) continue;
         room.realRoomId = live.realRoomId || room.realRoomId;
         await this.applyDetectedLiveStatus(room, live.liveStatus, '崩溃恢复检查');
         if (live.liveStatus === 1 && !this.hasActiveRecordingSession(room)) {
@@ -9755,11 +9691,50 @@ try {
     return recovered;
   }
 
+  isRecordingSourceBusy(filePath, includeMerges = false) {
+    const key = mediaPathKey(filePath);
+    if (this.subtitleTasks.has(key)) return true;
+    const matches = file => file && mediaPathKey(file) === key;
+    const jobs = [...this.recordingSessions.values(), ...this.finalizingRecordings, ...this.exportQueue, ...this.burnQueue,
+      this.activeExportQueueItem, this.activeBurnQueueItem, this.exportPreviewService.pendingRequest];
+    if (['queued', 'running'].includes(this.exportPreview?.status)) jobs.push(this.exportPreview);
+    if (this.exportProgress?.status === 'running') jobs.push(this.exportProgress);
+    if (includeMerges && [...this.rooms.values()].some(room =>
+      ['queued', 'running', 'retrying'].includes(room.mergeProgress?.status) &&
+      (matches(room.mergeProgress.outputPath) || room.mergeProgress.sourcePaths?.some(matches)))) return true;
+    // Never stringify a live session: it includes cyclic child process streams.
+    return jobs.some(job => job && [job.cleanPath, job.capturePath, job.sourcePath, job.outputPath,
+      job.request?.cleanPath, job.recording?.cleanPath].some(matches));
+  }
+
   manualMergeArtifacts(segment) {
-    return [...new Set([segment.cleanPath, `${segment.cleanPath}.metadata.json`, segment.capturePath,
-      segment.danmakuPath, segment.cssPath, segment.assPath,
-      segment.avatarManifestPath || deriveAvatarManifestPath(segment.cleanPath), deriveAvatarDirectory(segment.cleanPath),
-      segment.sceneCachePath || deriveSceneCachePath(segment.cleanPath), segment.scenePath || deriveSceneGraphPath(segment.cleanPath)].filter(Boolean))];
+    // Derive the deletion set from the selected recording. A user-supplied
+    // subtitle or metadata path is not proof of ownership of another file.
+    const file = segment.cleanPath;
+    return [file, file + '.metadata.json', deriveCapturePath(file),
+      deriveSiblingPath(file, 'danmaku', 'jsonl'), deriveSiblingPath(file, 'danmaku', 'css'),
+      deriveSiblingPath(file, 'danmaku', 'ass'), deriveAvatarManifestPath(file), deriveAvatarDirectory(file),
+      deriveSceneCachePath(file), deriveSceneGraphPath(file)];
+  }
+
+  async deleteVerifiedMergeSources(segments, outputPaths, expected, artifactSnapshot, onValidated) {
+    const keys = segments.map(segment => mediaPathKey(segment.cleanPath));
+    let locked = false;
+    try {
+      return await deleteManualMergeSources({
+        root: this.settings.outputDir, outputPaths, segments, expected, artifactSnapshot,
+        artifacts: segment => this.manualMergeArtifacts(segment),
+        isBusy: source => this.isRecordingSourceBusy(source),
+        onValidated: () => {
+          if (keys.some(key => this.manualCleanupSourcePaths.has(key))) throw new Error('源录像正在清理中。');
+          onValidated();
+          locked = true;
+          for (const key of keys) this.manualCleanupSourcePaths.add(key);
+        }
+      });
+    } finally {
+      if (locked) for (const key of keys) this.manualCleanupSourcePaths.delete(key);
+    }
   }
 
   async cancelMerge(roomId, expectedJobId = '') {
@@ -9799,13 +9774,14 @@ try {
     const room = this.getRoom(roomId);
     room.autoRecord = Boolean(enabled);
     if (room.autoRecord) room.recordingManuallyStopped = false;
+    else this.cancelPendingAutoStart(room);
     if (room.autoRecord && !room.monitoring) {
       await this.setMonitoring(room.id, true);
     } else {
       await this.saveStore();
     }
     this.log('info', `${roomLabel(room)} 自动录制已${room.autoRecord ? '开启' : '关闭'}；监听仍只负责状态和通知。`);
-    this.emitState();
+    this.markRoomDirty(room.id);
     return this.getState();
   }
 
@@ -9837,146 +9813,98 @@ try {
 
     const cleanupPaths = new Map();
     const protectedPaths = new Set();
-    const pathKey = (filePath) => {
-      const value = String(filePath || '').trim();
-      return value ? path.resolve(value).toLowerCase() : '';
-    };
-    const addCleanupPath = (filePath) => {
-      const key = pathKey(filePath);
-      if (key) {
-        cleanupPaths.set(key, String(filePath));
-      }
-    };
-    const addProtectedPath = (filePath) => {
-      const key = pathKey(filePath);
-      if (key) {
-        protectedPaths.add(key);
-      }
-    };
-    const addRecordingArtifacts = (recording, add) => {
-      if (!recording?.cleanPath) {
-        return;
-      }
-      const addKnownSiblings = (filePath) => {
-        const value = String(filePath || '').trim();
-        if (!value) {
-          return;
-        }
-        const parsed = path.parse(value);
-        const base = parsed.name.replace(/\.(?:clean|recording|finalizing)$/i, '');
-        const siblingNames = [
-          `${base}.danmaku.jsonl`,
-          `${base}.danmaku.avatars.json`,
-          `${base}.danmaku.avatars`,
-          `${base}.danmaku.css`,
-          `${base}.danmaku.ass`,
-          `${base}.danmaku-only.ass`,
-          `${base}.danmaku.mp4`,
-          `${base}.danmaku.mkv`,
-          `${base}.danmaku-only.mp4`,
-          `${base}.danmaku-only.mkv`,
-          `${base}.recording.mkv`,
-          `${base}.finalizing.mp4`
-        ];
-        for (const name of siblingNames) {
-          add(path.join(parsed.dir, name));
-        }
-      };
-      add(recording.cleanPath);
-      add(`${recording.cleanPath}.metadata.json`);
-      add(recording.capturePath);
-      add(recording.danmakuPath);
-      add(recording.avatarManifestPath || deriveAvatarManifestPath(recording.cleanPath));
-      add(deriveAvatarDirectory(recording.cleanPath));
-      add(recording.cssPath);
-      add(recording.assPath);
-      add(recording.burnedPath);
-      add(deriveSiblingPath(recording.cleanPath, 'danmaku', 'jsonl'));
-      add(deriveSiblingPath(recording.cleanPath, 'danmaku', 'css'));
-      add(deriveSiblingPath(recording.cleanPath, 'danmaku', 'ass'));
-      add(deriveSiblingPath(recording.cleanPath, 'danmaku-only', 'ass'));
-      add(deriveBurnedPath(recording.cleanPath, 'danmaku-gift'));
-      add(deriveBurnedPath(recording.cleanPath, 'danmaku'));
-      add(replaceExtension(recording.cleanPath, '.finalizing.mp4'));
-      addKnownSiblings(recording.cleanPath);
-      addKnownSiblings(recording.capturePath);
-    };
-
-    addRecordingArtifacts(mergedRecording, addProtectedPath);
-    for (const session of this.recordingSessions.values()) {
-      addRecordingArtifacts(session, addProtectedPath);
+    const pathKey = file => file ? mediaPathKey(file) : '';
+    const addProtected = file => { if (file) protectedPaths.add(pathKey(file)); };
+    for (const file of this.manualMergeArtifacts(mergedRecording)) addProtected(file);
+    addProtected(mergedRecording.burnedPath);
+    for (const session of [...this.recordingSessions.values(), ...this.finalizingRecordings]) {
+      if (!session.cleanPath) continue;
+      for (const file of this.manualMergeArtifacts(session)) addProtected(file);
+      addProtected(session.burnedPath);
     }
+    const addCandidate = file => {
+      if (!file || !isPathInsideDirectory(file, cleanupRoot) || protectedPaths.has(pathKey(file))) return;
+      // Unattended cleanup must retain the original metadata, event streams,
+      // CSS, avatar sets and already published videos alongside their source.
+      if (options.preserveSourceInputs && !/\.(?:tmp(?:\.(?:mp4|mkv))?|finalizing\.mp4)$/i.test(file)) return;
+      cleanupPaths.set(pathKey(file), path.resolve(file));
+    };
+    const directories = new Map();
     for (const segment of segments) {
-      addRecordingArtifacts(segment, addCleanupPath);
-      if (options.preserveSourceInputs) {
-        // The automatic merge flow never consumes original capture inputs.
-        // Explicit maintenance cleanup remains an independently confirmed
-        // user action and follows its existing confirmation contract.
-        addProtectedPath(segment.cleanPath);
-        addProtectedPath(segment.danmakuPath || deriveSiblingPath(segment.cleanPath, 'danmaku', 'jsonl'));
-        addProtectedPath(segment.avatarManifestPath || deriveAvatarManifestPath(segment.cleanPath));
-        addProtectedPath(deriveAvatarDirectory(segment.cleanPath));
-        addProtectedPath(segment.sceneCachePath || deriveSceneCachePath(segment.cleanPath));
-        addProtectedPath(segment.scenePath || deriveSceneGraphPath(segment.cleanPath));
-      }
+      const file = String(segment?.cleanPath || '');
+      if (!/\.clean\.(?:mkv|mp4)$/i.test(file) || /\.clip_/i.test(path.basename(file)) ||
+          !isPathInsideDirectory(file, cleanupRoot)) continue;
+      for (const artifact of this.manualMergeArtifacts(segment)) addCandidate(artifact);
+      const directory = path.dirname(file);
+      if (!directories.has(directory)) directories.set(directory, []);
+      directories.get(directory).push(file);
     }
-    // Burn/export can create area-specific ASS files and interrupted temporary
-    // sidecars. They are not all present in an older recording object, so
-    // enumerate only the exact source stem and only recognized generated
-    // suffixes. User clips, diagnostics and the merged result do not match.
-    for (const segment of segments) {
-      const cleanPath = String(segment?.cleanPath || '').trim();
-      if (!cleanPath || !isPathInsideDirectory(cleanPath, cleanupRoot)) continue;
-      const directory = path.dirname(cleanPath);
-      const entries = await fsp.readdir(directory, { withFileTypes: true }).catch(() => []);
+    // Read each directory once, even when a reconnect produced many parts.
+    // Only filenames belonging to the source stem are eligible.
+    const realRoot = await fsp.realpath(cleanupRoot);
+    const libraryRoot = await fsp.realpath(this.settings.outputDir);
+    if (mediaPathKey(realRoot) !== mediaPathKey(libraryRoot) && !isPathInsideDirectory(realRoot, libraryRoot)) {
+      throw new Error('合并目录已不在录像库中，已停止清理。');
+    }
+    for (const [directory, files] of directories) {
+      const actual = await fsp.realpath(directory).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (!actual) continue;
+      const expected = path.resolve(realRoot, path.relative(cleanupRoot, directory));
+      if (mediaPathKey(actual) !== mediaPathKey(expected)) throw new Error('源目录指向了其他位置，已停止清理。');
+      const entries = await fsp.readdir(directory, { withFileTypes: true });
       for (const entry of entries) {
-        const avatarDirectoryName = path.basename(deriveAvatarDirectory(cleanPath));
-        if (entry.isDirectory() && entry.name === avatarDirectoryName) {
-          addCleanupPath(path.join(directory, entry.name));
-          continue;
+        if (entry.isFile() && files.some(file => isGeneratedSegmentArtifactName(entry.name, file))) {
+          addCandidate(path.join(directory, entry.name));
         }
-        if (!entry.isFile() || !isGeneratedSegmentArtifactName(entry.name, cleanPath)) continue;
-        addCleanupPath(path.join(directory, entry.name));
       }
     }
-
-    if (options.preview) {
-      const items = [];
-      for (const [key, filePath] of cleanupPaths) {
-        if (protectedPaths.has(key) || !isPathInsideDirectory(filePath, cleanupRoot)) continue;
-        const stat = await fsp.stat(filePath).catch(() => null);
-        if (!stat?.isFile() && !stat?.isDirectory()) continue;
-        items.push({
-          path: filePath,
-          type: getCleanupArtifactType(filePath, stat),
-          sizeBytes: await getCleanupPreviewSize(filePath, stat)
-        });
-      }
-      return { preview: true, items };
+    const mergedPath = path.resolve(mergedRecording.cleanPath);
+    const snapshot = await snapshotArtifacts([mergedPath, ...cleanupPaths.values()]);
+    if (!snapshot[mergedPath]?.[0] || snapshot[mergedPath][2]) throw new Error('合并成片为空或已变化，源文件保留。');
+    const signature = crypto.createHash('sha256');
+    for (const file of Object.keys(snapshot).sort()) signature.update(JSON.stringify([file, snapshot[file]]));
+    const fingerprint = signature.digest('hex');
+    const items = [];
+    const sourceKeys = new Set(segments.filter(segment => segment?.cleanPath).map(segment => pathKey(segment.cleanPath)));
+    const busy = () => [...sourceKeys].some(key => this.manualCleanupSourcePaths.has(key) || this.isRecordingSourceBusy(key, true));
+    if (!options.preserveSourceInputs && busy()) throw new Error('源录像正在使用，无法清理，请稍后重新扫描。');
+    for (const file of cleanupPaths.values()) {
+      const stat = snapshot[file];
+      if (!stat) continue;
+      const directory = stat[2];
+      if (directory && !file.endsWith('.danmaku.avatars')) throw new Error('配套文件类型发生变化，已停止清理。');
+      const sizeBytes = directory ? Object.entries(snapshot).reduce((sum, [child, info]) =>
+        child.startsWith(file + path.sep) ? sum + info[0] : sum, 0) : stat[0];
+      items.push({ path: file, type: getCleanupArtifactType(file, directory), sizeBytes });
+    }
+    if (options.preview) return { preview: true, items, fingerprint };
+    if (options.confirmedFingerprint !== undefined && options.confirmedFingerprint !== fingerprint) {
+      throw new Error('合并成片或待清理文件在扫描后发生变化，整组已保留，请重新扫描。');
     }
 
     let deletedCount = 0;
     let failedCount = 0;
-    for (const [key, filePath] of cleanupPaths) {
-      if (protectedPaths.has(key)) {
-        continue;
+    const removedSources = new Set();
+    const lock = !options.preserveSourceInputs;
+    if (lock) for (const key of sourceKeys) this.manualCleanupSourcePaths.add(key);
+    try {
+      for (const item of items) {
+        try {
+          if (lock && this.isRecordingSourceBusy(item.path, true)) throw new Error('文件已被其它任务使用。');
+          await removeCheckedArtifact(item.path, snapshot);
+          if (sourceKeys.has(pathKey(item.path))) removedSources.add(pathKey(item.path));
+          deletedCount += 1;
+        } catch (error) {
+          failedCount += 1;
+          this.log('warn', `${roomLabel(room)} 删除小分段文件失败：${item.path}，${error.message}`);
+        }
       }
-      if (!isPathInsideDirectory(filePath, cleanupRoot)) {
-        failedCount += 1;
-        this.log('warn', `${roomLabel(room)} 源分段不在本次合并目录内，已拒绝清理：${filePath}`);
-        continue;
-      }
-      const stat = await fsp.stat(filePath).catch(() => null);
-      if (!stat?.isFile() && !stat?.isDirectory()) {
-        continue;
-      }
-      try {
-        await fsp.rm(filePath, { recursive: stat.isDirectory(), force: true });
-        deletedCount += 1;
-      } catch (error) {
-        failedCount += 1;
-        this.log('warn', `${roomLabel(room)} 删除小分段文件失败：${filePath}，${error.message}`);
-      }
+    } finally {
+      if (lock) for (const key of sourceKeys) this.manualCleanupSourcePaths.delete(key);
+    }
+    if (removedSources.size) {
+      this.recordings = this.recordings.filter(row => !removedSources.has(pathKey(row.cleanPath)));
+      this.markRecordingsDirty();
     }
 
     let emptyDirectoryCount = 0;
@@ -9986,10 +9914,7 @@ try {
         pathKey(session.outputDir || path.dirname(session.cleanPath))
       )
     );
-    const sourceDirectories = new Set(
-      segments.map((segment) => path.dirname(String(segment.cleanPath || ''))).filter(Boolean)
-    );
-    for (const directory of sourceDirectories) {
+    for (const directory of directories.keys()) {
       const directoryKey = pathKey(directory);
       if (
         !directoryKey ||
@@ -10034,8 +9959,8 @@ try {
       } else {
         this.pendingSegmentCleanups.delete(cleanupId);
       }
-      await this.saveStore();
     }
+    if (cleanupId || removedSources.size) await this.saveStore();
     return { deletedCount, failedCount };
   }
 
@@ -10070,32 +9995,44 @@ try {
   }
 
   async enqueueBurnRecording(room, recording, options = {}) {
-    if (!room?.id || this.removingRoomIds.has(room.id) || !this.rooms.has(room.id)) {
+    if (this.draining || !room?.id || this.removingRoomIds.has(room.id) || this.rooms.get(room.id) !== room) {
       return null;
     }
     if (!recording?.cleanPath || !recording?.danmakuPath || recording.valid === false) {
       throw new Error(`${roomLabel(room)} 没有可烧录的有效录像。`);
     }
+    if (options.outputPath) this.assertExportOutputPath(path.dirname(options.outputPath), options.outputPath, recording.cleanPath);
     if (options.automatic && process.platform === 'win32' && Number(recording.durationSec || 0) >= AUTO_LONG_BURN_SECONDS) {
       this.log('warn', `${roomLabel(room)} 自动长录像烧录已暂停，等待桌面回归验收；源录像、弹幕 JSONL 和 Scene 缓存已保留。`);
       return null;
     }
     const requestedCodec = normalizeBurnCodec(options.codec || this.settings.burnCodec);
-    const cleanPathKey = path.resolve(recording.cleanPath).toLowerCase();
+    const cleanPathKey = mediaPathKey(recording.cleanPath);
+    const stat = await fsp.stat(recording.cleanPath).catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (this.draining || this.removingRoomIds.has(room.id) || this.rooms.get(room.id) !== room) return null;
+    if (this.manualCleanupSourcePaths.has(cleanPathKey)) {
+      throw businessError('MERGE_SOURCE_CLEANUP_PENDING', '源文件正在清理，请使用合并成片。', 409);
+    }
     const duplicate = [this.activeBurnQueueItem, ...this.burnQueue].filter(Boolean).find(
-      (item) => item.roomId === room.id && path.resolve(item.recording.cleanPath).toLowerCase() === cleanPathKey
+      (item) => item.roomId === room.id && mediaPathKey(item.recording.cleanPath) === cleanPathKey
     );
     if (duplicate) {
       this.log('warn', `${roomLabel(room)} 这场录像已经在烧录队列中。`);
       return duplicate;
     }
-    if (this.isRoomBurning(room)) {
-      const activePath = path.resolve(room.currentRecording?.cleanPath || '').toLowerCase();
+    // currentRecording may already point to a later broadcast. The queue
+    // item above is authoritative for a running job in this room.
+    if (this.isRoomBurning(room) && this.activeBurnQueueItem?.roomId !== room.id) {
+      const activePath = mediaPathKey(room.currentRecording?.cleanPath || '');
       if (activePath === cleanPathKey) {
         this.log('warn', `${roomLabel(room)} 这场录像已经在生成弹幕视频。`);
         return null;
       }
     }
+    const overlayMode = normalizeBurnOverlayMode(options.overlayMode || this.settings.burnOverlayMode);
     const item = {
       id: crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
       roomId: room.id,
@@ -10103,44 +10040,61 @@ try {
       recording: cloneRecordingState(recording),
       options: {
         ...options,
+        sourceSnapshot: stat ? mediaSourceSnapshot(recording.cleanPath, stat) : null,
+        overlayMode,
+        danmakuArea: normalizeDanmakuDisplayArea(options.danmakuArea || this.settings.burnDanmakuArea),
+        stylePreset: normalizeDanmakuStylePreset(options.stylePreset ?? this.settings.burnDanmakuStylePreset),
+        styleLayout: normalizeDanmakuStyleLayout(options.styleLayout ?? this.settings.burnDanmakuStyleLayout),
+        avatarMode: normalizeBurnAvatarMode(options.avatarMode ?? this.settings.burnAvatarMode),
         codec: requestedCodec,
         crf: clamp(Number(options.crf ?? this.settings.burnCrf), 16, 35)
       },
       label: `${roomLabel(room)}：${path.basename(recording.cleanPath)}`,
       createdAt: Date.now()
     };
+    item.progress = createFfmpegJobProgress({
+      kind: 'burn', label: item.label, outputPath: options.outputPath || deriveBurnedPath(recording.cleanPath, overlayMode),
+      durationSec: recording.durationSec, roomId: room.id, codec: requestedCodec
+    });
+    Object.assign(item.progress, { id: item.id, status: 'queued', message: '弹幕烧录已排队，等待媒体资源' });
     this.burnQueue.push(item);
+    this.markRoomDirty(room.id);
     const position = this.burnQueue.length;
     this.log('info', `已加入烧录队列 #${position}：${item.label}`);
-    this.emitState();
+    this.markMediaJobDirty();
     this.pumpBurnQueue();
     return item;
   }
 
   pumpBurnQueue() {
-    if (this.burnQueueRunning || this.burnSessions.size > 0) {
+    if (this.draining || this.burnQueueRunning || this.burnSessions.size > 0) {
       return;
     }
     const item = this.burnQueue[0];
     if (!item) {
-      this.emitState();
+      this.markMediaJobDirty();
       this.scheduleQueuedUpdateCheck();
       return;
     }
     this.burnQueueRunning = true;
     this.activeBurnQueueItem = item;
-    this.emitState();
+    this.burnCancelRequests.delete(item.roomId);
+    const cancelled = () => item.cancelled || this.draining || this.rooms.get(item.roomId) !== item.room ||
+      this.removingRoomIds.has(item.roomId) || this.burnCancelRequests.has(item.roomId);
+    this.markMediaJobDirty();
     setImmediate(async () => {
       let lease = null;
       const removeWaitingItem = () => {
         const index = this.burnQueue.findIndex((candidate) => candidate.id === item.id);
         if (index >= 0) {
           this.burnQueue.splice(index, 1);
-          this.emitState();
+          this.markMediaJobDirty();
         }
       };
       try {
+        if (cancelled()) return;
         await this.waitForRuntimeCapabilities();
+        if (cancelled()) return;
         const codec = this.chooseBurnCodec(item.options.codec || this.settings.burnCodec);
         this.requireAvailableBurnCodec(codec, '弹幕烧录');
         lease = await this.mediaJobs.acquire({
@@ -10148,24 +10102,38 @@ try {
           type: 'burn',
           ...this.getTranscodeResourcePlan(codec, item.recording?.videoInfo,
             { gpuComposite: true, cpuComposite: !isJetsonGstreamerCodec(codec) }),
-          cancel: () => this.cancelBurnDanmaku(item.roomId).catch(() => {})
+          cancel: () => this.cancelBurnDanmaku(item.roomId, item.id).catch(() => {})
         });
+        if (cancelled()) return;
+        await verifyMediaSource(item.options.sourceSnapshot);
+        if (cancelled()) return;
         const started = await this.startBurnRecording(item.room, item.recording, {
           ...item.options,
           codec,
-          onProgressCreated: removeWaitingItem
+          isCancelled: cancelled,
+          onProgressCreated: progress => {
+            if (progress) progress.id = item.id;
+            removeWaitingItem();
+            this.markRoomDirty(item.roomId);
+          }
         });
         if (started) {
           await this.waitForBurnIdle(item.roomId);
         }
       } catch (error) {
-        this.log('error', `烧录队列任务失败：${item.label}，${error.message || String(error)}`);
+        if (!cancelled() && !['BR2K_MEDIA_CANCELLED', 'MEDIA_JOB_CANCELLED'].includes(error.code)) {
+          finishFfmpegJobProgress(item.progress, 'error', '烧录启动失败：' + error.message);
+          item.room.burnProgress = item.progress;
+          this.log('error', `烧录队列任务失败：${item.label}，${error.message || String(error)}`);
+        }
       } finally {
         removeWaitingItem();
         lease?.release();
+        this.burnCancelRequests.delete(item.roomId);
         this.activeBurnQueueItem = null;
         this.burnQueueRunning = false;
-        this.emitState();
+        this.markRoomDirty(item.roomId);
+        this.markMediaJobDirty();
         this.pumpBurnQueue();
       }
     });
@@ -10192,13 +10160,14 @@ try {
     if (!recording?.cleanPath || !recording?.danmakuPath) {
       throw businessError('RECORDING_NOT_FOUND', `${roomLabel(room)} 没有可生成字幕的最近录像。`, 404);
     }
-    const assets = await this.generateSubtitleAssets(recording, {
+    const assets = await this.withSubtitleTask(recording.cleanPath, onChild => this.generateSubtitleAssets(recording, {
+      onChild,
       overlayMode: options.overlayMode || this.settings.burnOverlayMode,
       danmakuArea: options.danmakuArea || this.settings.burnDanmakuArea,
       stylePreset: options.stylePreset,
       styleLayout: options.styleLayout,
       avatarMode: options.avatarMode ?? this.settings.burnAvatarMode
-    });
+    }));
     this.log('success', `${roomLabel(room)} 字幕文件已生成：${path.basename(assets.cssPath)} / ${path.basename(assets.assPath)}`);
     this.emitState();
     return this.getState();
@@ -11351,6 +11320,13 @@ try {
     }
   }
 
+  trackBurnProcess(roomId, child) {
+    this.burnSessions.set(roomId, child);
+    if (child && (this.draining || this.burnCancelRequests.has(roomId))) {
+      requestFfmpegStop(child, { graceful: false, timeoutMs: 1500 });
+    }
+  }
+
   async startSceneGraphBurnRecording(room, recording, options, context) {
     const source = context || {};
     const burnCodec = source.burnCodec;
@@ -11366,6 +11342,8 @@ try {
     const decoderInfo = this.getHardwareDecoder(recording.videoInfo || mediaInfo.videoInfo, burnCodec);
     if (options.prepareOnly) {
       const tracks = await this.generateSceneAssTracks(recording, {
+        includeGraph: false,
+        isCancelled: options.isCancelled,
         overlayMode,
         danmakuArea,
         stylePreset,
@@ -11379,7 +11357,7 @@ try {
       return true;
     }
     const burnedPath = options.outputPath || deriveBurnedPath(recording.cleanPath, overlayMode);
-    const burnedTmpPath = replaceExtension(burnedPath, '.tmp.' + getContainerFromPath(burnedPath));
+    const burnedTmpPath = temporaryMediaPath(burnedPath);
     const burnFps = recording.videoInfo?.fps || mediaInfo.videoInfo?.fps || 30;
     const burnTimeline = getBurnTimelineAlignment(recording, 0, durationSec, actualTimeline);
     const copySourceAudio = canCopyWholeSourceAudio(mediaInfo, 0, durationSec, burnTimeline);
@@ -11399,6 +11377,7 @@ try {
         videoInfo: recording.videoInfo || mediaInfo.videoInfo,
         durationSec
       });
+      if (options.isCancelled?.()) throw Object.assign(new Error('烧录已取消。'), { code: 'BR2K_MEDIA_CANCELLED' });
       const graph = durationSec > 0 ? clipSceneGraph(sceneResult.graph, 0, durationSec, { shiftTime: false }) : sceneResult.graph;
       const legacyAssPath = isJetsonGstreamerCodec(burnCodec) ? await this.writeLegacySceneCompatibilityAss(
         path.join(sceneDirectory, 'scene.legacy.ass'),
@@ -11421,6 +11400,7 @@ try {
         target: 'jetson',
         legacyAssPath
       }) : null;
+      if (options.isCancelled?.()) throw Object.assign(new Error('烧录已取消。'), { code: 'BR2K_MEDIA_CANCELLED' });
       const progress = createFfmpegJobProgress({
         kind: 'burn',
         label: '生成 Scene Graph 弹幕版：' + path.basename(burnedPath),
@@ -11464,19 +11444,24 @@ try {
         this.markRoomDirty(room.id);
       };
       const finish = async (processingError) => {
-        const cancelled = this.burnCancelRequests.delete(room.id) || processingError?.code === 'BR2K_MEDIA_CANCELLED';
+        let cancelled = this.burnCancelRequests.has(room.id) || processingError?.code === 'BR2K_MEDIA_CANCELLED';
         let failure = processingError || null;
         if (!cancelled && !failure) {
           try {
             const result = await probeMediaFileInfo(this.ffmpegPath, burnedTmpPath, { timeoutMs: 15000 });
-            if (!result.videoInfo || (await getFileSize(burnedTmpPath)) < 32 * 1024) {
+            if (!result.videoInfo || !(await hasUsableVideoPayload(this.ffmpegPath, burnedTmpPath))) {
               throw new Error('Scene Graph 烧录临时输出未通过视频流与文件大小验证。');
             }
-            await atomicReplaceFile(burnedTmpPath, burnedPath);
+            await atomicReplaceFile(burnedTmpPath, burnedPath, {
+              isCancelled: () => this.draining || this.burnCancelRequests.has(room.id),
+              sources: [options.sourceSnapshot]
+            });
           } catch (error) {
+            cancelled = error.code === 'BR2K_MEDIA_CANCELLED' || this.burnCancelRequests.has(room.id);
             failure = error;
           }
         }
+        this.burnCancelRequests.delete(room.id);
         room.burning = false;
         this.burnSessions.delete(room.id);
         if (cancelled) {
@@ -11497,6 +11482,12 @@ try {
           await fsp.rm(burnedTmpPath, { force: true }).catch(() => {});
           finishFfmpegJobProgress(progress, 'error', 'Scene Graph 烧录失败：' + failure.message);
           this.log('error', roomLabel(room) + ' Scene Graph 烧录失败：' + failure.message);
+          if (this.settings.notifyBurnEnded) {
+            this.notify('弹幕版烧录失败', roomLabel(room) + ' ' + path.basename(burnedPath), 'burn.failed', {
+              roomId: room.id, roomTitle: room.title || '', anchor: room.anchor || '',
+              fileName: path.basename(burnedPath), exitCode: failure.exitCode ?? null
+            });
+          }
         }
         await this.cleanupPendingSegmentCleanupsForRoom(room);
         this.emitState(['room', 'recording', 'mediaJob']);
@@ -11551,7 +11542,7 @@ try {
                 }),
               decoder: decoderInfo,
               onStderr,
-              onChild: (child) => this.burnSessions.set(room.id, child),
+              onChild: (child) => this.trackBurnProcess(room.id, child),
               beforeRetry: () => fsp.rm(burnedTmpPath, { force: true }).catch(() => {}),
               onFallback: onDecoderFallback,
               label: roomLabel(room) + ' Jetson Scene Graph 烧录'
@@ -11569,7 +11560,7 @@ try {
               runJob: (args, stderr, jobOptions) => runFfmpegJob(this.ffmpegPath, args, stderr, jobOptions),
               runFallback: this.runFfmpegWithHardwareDecodeFallback.bind(this),
               onStderr,
-              onChild: (child) => this.burnSessions.set(room.id, child),
+              onChild: (child) => this.trackBurnProcess(room.id, child),
               onFallback: onDecoderFallback,
               onRenderer: (renderer) => {
                 progress.activePipeline.sceneRenderer = renderer;
@@ -11588,6 +11579,11 @@ try {
         }
         try {
           await finish(processingError);
+        } catch (error) {
+          this.burnSessions.delete(room.id);
+          room.burning = false;
+          this.log('error', `${roomLabel(room)} 烧录收尾失败：${error.message}`);
+          this.markRoomDirty(room.id);
         } finally {
           if (processingError?.diagnosticDirectory) this.log('error', `Scene 失败诊断已保留：${processingError.diagnosticDirectory}`);
           else await fsp.rm(sceneDirectory, { recursive: true, force: true }).catch(() => {});
@@ -11614,6 +11610,7 @@ try {
       return false;
     }
     await this.waitForRuntimeCapabilities();
+    if (options.isCancelled?.()) return false;
     const burnCodec = this.chooseBurnCodec(options.codec || this.settings.burnCodec);
     this.requireAvailableBurnCodec(burnCodec, '自动弹幕烧录');
     const burnCrf = clamp(Number(options.crf ?? this.settings.burnCrf), 16, 35);
@@ -11626,8 +11623,8 @@ try {
       const stylePreset = this.resolveSceneGraphStylePreset(requestedStylePreset);
       const styleLayout = normalizeDanmakuStyleLayout(options.styleLayout ?? this.settings.burnDanmakuStyleLayout);
       const avatarMode = normalizeBurnAvatarMode(options.avatarMode ?? this.settings.burnAvatarMode);
-      this.burnCancelRequests.delete(room.id);
-      const mediaInfo = await probeMediaFileInfo(this.ffmpegPath, recording.cleanPath);
+      const mediaInfo = await probeMediaFileInfo(this.ffmpegPath, recording.cleanPath, { readFrameClock: true });
+      if (options.isCancelled?.()) return false;
       const durationSec = await this.resolveRecordingDuration(recording, mediaInfo);
       if (durationSec > 0) {
         recording.durationSec = durationSec;
@@ -11650,6 +11647,7 @@ try {
         this.log('warn', `自动烧录实际 PTS 探测失败，按无起始 A/V 偏移继续：${compactLogLine(error.message)}`);
         return { actualClipProbe: true, firstVideoPts: null, firstAudioPts: null, avStartDeltaSec: null, avBoundaryToleranceSec: 0.08 };
       });
+      if (options.isCancelled?.()) return false;
       if (SCENE_STYLE_PRESETS.includes(stylePreset)) {
         return this.startSceneGraphBurnRecording(room, recording, options, {
           burnCodec,
@@ -11671,7 +11669,7 @@ try {
         return true;
       }
       const burnedPath = options.outputPath || deriveBurnedPath(recording.cleanPath, overlayMode);
-      const burnedTmpPath = replaceExtension(burnedPath, `.tmp.${getContainerFromPath(burnedPath)}`);
+      const burnedTmpPath = temporaryMediaPath(burnedPath);
       recording.burnedPath = burnedPath;
       const codecInfo = this.getBurnCodecInfo(burnCodec);
       const decoderInfo = this.getHardwareDecoder(recording.videoInfo || mediaInfo.videoInfo, burnCodec);
@@ -11779,7 +11777,7 @@ try {
         this.markRoomDirty(room.id);
       };
       const finishBurn = async (processingError = null) => {
-        const cancelled = this.burnCancelRequests.delete(room.id) || processingError?.code === 'BR2K_MEDIA_CANCELLED';
+        let cancelled = this.burnCancelRequests.has(room.id) || processingError?.code === 'BR2K_MEDIA_CANCELLED';
         let validationError = processingError;
         let exitCode = Number.isFinite(Number(processingError?.ffmpegExitCode))
           ? Number(processingError.ffmpegExitCode)
@@ -11791,15 +11789,20 @@ try {
         if (!cancelled && !processingError && exitCode === 0) {
           try {
             const result = await probeMediaFileInfo(this.ffmpegPath, burnedTmpPath, { timeoutMs: 15000 });
-            if (!result.videoInfo || (await getFileSize(burnedTmpPath)) < 32 * 1024) {
+            if (!result.videoInfo || !(await hasUsableVideoPayload(this.ffmpegPath, burnedTmpPath))) {
               throw new Error('烧录临时输出未通过视频流与文件大小验证。');
             }
-            await atomicReplaceFile(burnedTmpPath, burnedPath);
+            await atomicReplaceFile(burnedTmpPath, burnedPath, {
+              isCancelled: () => this.draining || this.burnCancelRequests.has(room.id),
+              sources: [options.sourceSnapshot]
+            });
           } catch (error) {
+            cancelled = error.code === 'BR2K_MEDIA_CANCELLED' || this.burnCancelRequests.has(room.id);
             validationError = error;
             exitCode = -1;
           }
         }
+        this.burnCancelRequests.delete(room.id);
         room.burning = false;
         this.burnSessions.delete(room.id);
         await this.cleanupAvatarOverlayLayer(avatarLayer);
@@ -11869,7 +11872,7 @@ try {
               includeAudio: Boolean(mediaInfo.audioInfo),
               copyAudio: copySourceAudio,
               timelineAlignment: burnTimeline,
-              onChild: (child) => this.burnSessions.set(room.id, child),
+              onChild: (child) => this.trackBurnProcess(room.id, child),
               onStderr: handleBurnLog,
               onProgress: handleBurnProgress,
               onStage: setBurnStage,
@@ -11970,7 +11973,7 @@ try {
                       }),
                     decoder: decoderInfo,
                     onStderr: handleBurnStderr,
-                    onChild: (child) => this.burnSessions.set(room.id, child),
+                    onChild: (child) => this.trackBurnProcess(room.id, child),
                     beforeRetry: () => fsp.rm(burnedTmpPath, { force: true }).catch(() => {}),
                     onFallback: onDecoderFallback,
                     label: `${roomLabel(room)} Jetson 烧录`
@@ -11985,7 +11988,7 @@ try {
                 decoder: decoderInfo,
                 createArgs: createFullBurnArgs,
                 onStderr: handleBurnStderr,
-                onChild: (child) => this.burnSessions.set(room.id, child),
+                onChild: (child) => this.trackBurnProcess(room.id, child),
                 beforeRetry: () => fsp.rm(burnedTmpPath, { force: true }).catch(() => {}),
                 onDecoderFallback,
                 onCudaFallback: onCudaAvatarCompositeFallback,
@@ -12026,8 +12029,28 @@ try {
     return true;
   }
 
-  async cancelBurnDanmaku(roomId) {
+  async cancelBurnDanmaku(roomId, expectedJobId = '') {
     const room = this.getRoom(roomId);
+    const active = this.activeBurnQueueItem?.roomId === room.id ? this.activeBurnQueueItem : null;
+    const running = this.isRoomBurning(room);
+    const queued = this.burnQueue.find(item => item.roomId === room.id &&
+      (expectedJobId ? item.id === expectedJobId : !running));
+    if (expectedJobId && !queued && active?.id !== expectedJobId && (!running || room.burnProgress?.id !== expectedJobId)) {
+      throw businessError('BURN_TASK_CHANGED', '当前烧录任务已变化，请刷新后操作。', 409);
+    }
+    if (queued) {
+      queued.cancelled = true;
+      this.burnQueue = this.burnQueue.filter(item => item !== queued);
+      if (this.mediaJobs.snapshot().some(job => job.id === queued.id && job.status === 'queued')) {
+        this.mediaJobs.cancel(queued.id);
+      }
+      this.log('info', `已取消排队烧录：${queued.label}`);
+      this.markRoomDirty(room.id);
+      this.markMediaJobDirty();
+      if (queued !== active || !running) return this.getState();
+    }
+    if (!active && !running) return this.getState();
+    if (active) active.cancelled = true;
     this.burnCancelRequests.add(room.id);
     const ffmpeg = this.burnSessions.get(room.id);
     if (!ffmpeg) {
@@ -12045,6 +12068,30 @@ try {
     requestFfmpegStop(ffmpeg, { graceful: false, timeoutMs: 1500 });
     this.emitState(['room', 'mediaJob']);
     return this.getState();
+  }
+
+  async withSubtitleTask(cleanPath, generate) {
+    if (typeof cleanPath !== 'string' || !cleanPath.trim()) throw businessError('RECORDING_NOT_FOUND', '请选择录像文件。', 400);
+    if (this.draining) throw businessError('SERVICE_DRAINING', '服务正在退出，无法生成字幕。', 409);
+    const key = mediaPathKey(cleanPath.trim());
+    if (this.subtitleTasks.has(key)) throw businessError('SUBTITLE_BUSY', '正在为这条录像生成字幕，请等待当前任务完成。', 409);
+    if (this.manualCleanupSourcePaths.has(key)) throw businessError('MERGE_SOURCE_CLEANUP_PENDING', '源文件正在清理，请使用合并成片。', 409);
+    if ([...this.recordingSessions.values(), ...this.finalizingRecordings].some(session =>
+      session.cleanPath && mediaPathKey(session.cleanPath) === key)) {
+      throw businessError('RECORDING_BUSY', '录像还在写入，请等录制收尾完成。', 409);
+    }
+    const task = { child: null, completion: null };
+    this.subtitleTasks.set(key, task);
+    try {
+      task.completion = generate(child => {
+        task.child = child;
+        if (child && this.draining) requestFfmpegStop(child, { graceful: false, timeoutMs: 1500 });
+      });
+      return await task.completion;
+    } finally {
+      this.subtitleTasks.delete(key);
+      this.scheduleQueuedUpdateCheck();
+    }
   }
 
   async generateSceneAssTracks(recording, options = {}) {
@@ -12072,87 +12119,56 @@ try {
       : durationSec > 0
         ? durationSec
         : 0;
-    const tracks = [];
-    let selectedGraph = null;
-    for (const preset of presets) {
-      let graph = buildSceneGraph(
-        events,
-        this.getSceneGraphOptions(normalized, {
-          ...options,
-          stylePreset: preset,
-          avatarAssets,
-          videoInfo: options.videoInfo || normalized.videoInfo
-        })
-      );
-      if (endTime > startTime) {
-        graph = clipSceneGraph(graph, startTime, endTime, { shiftTime: options.shiftTime === true });
-      } else if (durationSec > 0) {
-        graph = clipSceneGraph(graph, 0, durationSec, { shiftTime: false });
-      }
-      const compiled = compileSceneToAss(graph);
-      const assPath = options.assPath && presets.length === 1
-        ? String(options.assPath)
-        : deriveSceneAssPath(normalized.cleanPath, preset);
-      const temporaryAssPath = assPath + '.' + process.pid + '.' + Date.now() + '.tmp';
-      await fsp.writeFile(temporaryAssPath, compiled.ass, { encoding: 'utf8', mode: 0o660 });
-      await atomicReplaceFile(temporaryAssPath, assPath);
-      tracks.push({
-        preset,
-        assPath,
-        objectCount: compiled.objectCount,
-        degradedEffects: compiled.degradedEffects
-      });
-      if (preset === selectedStyle) selectedGraph = graph;
-    }
-    if (!selectedGraph) {
-      selectedGraph = buildSceneGraph(
-        events,
-        this.getSceneGraphOptions(normalized, {
-          ...options,
-          stylePreset: selectedStyle,
-          avatarAssets,
-          videoInfo: options.videoInfo || normalized.videoInfo
-        })
-      );
-      if (durationSec > 0) selectedGraph = clipSceneGraph(selectedGraph, 0, durationSec, { shiftTime: false });
-    }
-    const scenePath = normalized.scenePath || deriveSceneGraphPath(normalized.cleanPath);
-    if (options.persistSceneGraph !== false) {
-      await writeSceneGraph(scenePath, selectedGraph);
-      normalized.scenePath = scenePath;
-      normalized.sceneStatus = 'ready';
-      normalized.sceneEventCount = events.length;
-    }
-
-    let remuxPath = '';
-    if (options.remux !== false) {
-      const selectedTrack = tracks.find((track) => track.preset === selectedStyle) || tracks[0];
-      if (selectedTrack) {
-        remuxPath = String(options.remuxPath || deriveSceneMkvPath(normalized.cleanPath, selectedTrack.preset));
-        const temporaryRemuxPath = remuxPath + '.' + process.pid + '.tmp.mkv';
-        await fsp.rm(temporaryRemuxPath, { force: true });
-        await runFfmpegJob(
-          this.ffmpegPath,
-          createSceneAssRemuxArgs({
-            cleanPath: normalized.cleanPath,
-            assPath: selectedTrack.assPath,
-            outputPath: temporaryRemuxPath,
-            title: 'BiliRecord2K Scene ' + selectedTrack.preset
-          })
-        );
-        await atomicReplaceFile(temporaryRemuxPath, remuxPath);
-      }
-    }
-    return {
-      scenePath,
-      sceneCachePath: normalized.sceneCachePath || deriveSceneCachePath(normalized.cleanPath),
-      eventCount: events.length,
-      selectedStyle,
-      canvas: selectedGraph.canvas,
-      graph: selectedGraph,
-      tracks,
-      remuxPath
+    const staged = [];
+    const stage = outputPath => {
+      const temporaryPath = path.join(path.dirname(outputPath), `.br2k-track-${crypto.randomUUID()}${path.extname(outputPath)}`);
+      staged.push({ temporaryPath, outputPath });
+      return temporaryPath;
     };
+    const tracks = presets.map(preset => {
+      const assPath = options.assPath && presets.length === 1
+        ? String(options.assPath) : deriveSceneAssPath(normalized.cleanPath, preset);
+      return { preset, assPath, temporaryPath: stage(assPath) };
+    });
+    const scenePath = normalized.scenePath || deriveSceneGraphPath(normalized.cleanPath);
+    const sceneFile = options.persistSceneGraph === false ? '' : stage(scenePath);
+    const selectedTrack = tracks.find(track => track.preset === selectedStyle) || tracks[0];
+    const remuxPath = options.remux === false ? '' :
+      String(options.remuxPath || deriveSceneMkvPath(normalized.cleanPath, selectedTrack.preset));
+    const isCancelled = () => this.draining || options.isCancelled?.();
+    try {
+      if (remuxPath) {
+        await assertDiskSpace(remuxPath, { estimatedBytes: await getFileSize(normalized.cleanPath) });
+      }
+      const result = await buildSceneTracksJob({
+        events, selectedStyle, tracks, startTime, endTime, shiftTime: options.shiftTime === true,
+        sceneFile, includeGraph: options.includeGraph !== false,
+        options: this.getSceneGraphOptions(normalized, {
+          ...options, avatarAssets, videoInfo: options.videoInfo || normalized.videoInfo
+        })
+      }, { entry: SERVER_ENTRY, singleExecutable: isSingleExecutableRuntime(), onChild: options.onChild });
+      if (isCancelled()) throw Object.assign(new Error('字幕生成已取消。'), { code: 'BR2K_MEDIA_CANCELLED' });
+      if (remuxPath) {
+        // Read this job's staged track even if a second export is updating
+        // the same destination. Publish all tracks only after mux succeeds.
+        const output = stage(remuxPath);
+        await runFfmpegJob(this.ffmpegPath, createSceneAssRemuxArgs({
+          cleanPath: normalized.cleanPath, assPath: selectedTrack.temporaryPath,
+          outputPath: output, title: 'BiliRecord2K Scene ' + selectedTrack.preset
+        }), () => {}, { onChild: options.onChild });
+        const media = await probeMediaFileInfo(this.ffmpegPath, output);
+        if (!media.videoInfo || !(await hasUsableVideoPayload(this.ffmpegPath, output))) {
+          throw new Error('字幕封装未生成可播放的视频，已保留原文件。');
+        }
+      }
+      await publishMediaFiles(staged, { isCancelled, sources: [options.sourceSnapshot] });
+      return {
+        ...result, scenePath, sceneCachePath: normalized.sceneCachePath || deriveSceneCachePath(normalized.cleanPath),
+        eventCount: events.length, selectedStyle, remuxPath
+      };
+    } finally {
+      await Promise.all(staged.map(file => fsp.rm(file.temporaryPath, { force: true }).catch(() => {})));
+    }
   }
 
   async generateSubtitleAssets(recording, options = {}) {
@@ -12175,7 +12191,7 @@ try {
     const assPath =
       options.assPath ||
       deriveSiblingPath(recording.cleanPath, createDanmakuAssSuffix(overlayMode, danmakuArea), 'ass');
-    const temporaryAssPath = `${assPath}.${process.pid}.${Date.now()}.tmp`;
+    const temporaryAssPath = path.join(path.dirname(assPath), `.br2k-subtitle-${crypto.randomUUID()}.tmp`);
     const avatarPlanPath = `${temporaryAssPath}.avatar-plan.json`;
     // This compatibility entry point is also consumed by the established
     // ASS-plus-real-avatar export path. New Scene Graph callers use
@@ -12183,6 +12199,7 @@ try {
     // avatar motion plan intact for existing exports.
     if (options.sceneGraph === true && SCENE_STYLE_PRESETS.includes(stylePreset)) {
       const sceneResult = await this.generateSceneAssTracks(recording, {
+        includeGraph: false,
         overlayMode,
         danmakuArea,
         stylePreset,
@@ -12216,30 +12233,38 @@ try {
         degradedEffects: track.degradedEffects
       };
     }
-    const result = await runAssWorkerJob({
-      danmakuPath: recording.danmakuPath,
-      cssPath,
-      assPath: temporaryAssPath,
-      avatarPlanPath,
-      overlayMode,
-      danmakuArea,
-      stylePreset,
-      styleLayout,
-      videoInfo: hasUsableVideoCanvas(videoInfo)
-        ? { width: Math.round(Number(videoInfo.width)), height: Math.round(Number(videoInfo.height)) }
-        : undefined,
-      startTime: options.startTime,
-      endTime: options.endTime,
-      shiftTime: options.shiftTime,
-      avatarOverlayMaxEntries: avatarOverlayEntryLimit(avatarMode),
-      avatarOverlayMaxSegmentsPerEntry: MAX_AVATAR_OVERLAY_SEGMENTS_PER_ENTRY
-    });
-    const generatedAss = await fsp.readFile(temporaryAssPath, 'utf8').catch(() => '');
-    if (!generatedAss.includes('[Script Info]') || !generatedAss.includes('[Events]')) {
+    let result;
+    try {
+      result = await runAssWorkerJob({
+        danmakuPath: recording.danmakuPath,
+        cssPath,
+        assPath: temporaryAssPath,
+        avatarPlanPath,
+        overlayMode,
+        danmakuArea,
+        stylePreset,
+        styleLayout,
+        videoInfo: hasUsableVideoCanvas(videoInfo)
+          ? { width: Math.round(Number(videoInfo.width)), height: Math.round(Number(videoInfo.height)) }
+          : undefined,
+        startTime: options.startTime,
+        endTime: options.endTime,
+        shiftTime: options.shiftTime,
+        avatarOverlayMaxEntries: avatarOverlayEntryLimit(avatarMode),
+        avatarOverlayMaxSegmentsPerEntry: MAX_AVATAR_OVERLAY_SEGMENTS_PER_ENTRY
+      }, options.onChild);
+      // The worker already wrote the body. Verify the header without
+      // reading an entire multi-hour ASS track back into the main process.
+      const header = Buffer.alloc(64 * 1024);
+      const handle = await fsp.open(temporaryAssPath, 'r');
+      try { await handle.read(header); } finally { await handle.close(); }
+      if (!header.includes('[Script Info]') || !header.includes('[Events]')) {
+        throw new Error('生成的 ASS 字幕未通过结构验证。');
+      }
+      await atomicReplaceFile(temporaryAssPath, assPath, { isCancelled: () => this.draining });
+    } finally {
       await fsp.rm(temporaryAssPath, { force: true }).catch(() => {});
-      throw new Error('生成的 ASS 字幕未通过结构验证。');
     }
-    await atomicReplaceFile(temporaryAssPath, assPath);
     recording.cssPath = cssPath;
     recording.assPath = assPath;
     return {
@@ -12256,7 +12281,12 @@ try {
     };
   }
 
-  async prepareSubtitleExport(options = {}) {
+  prepareSubtitleExport(options = {}) {
+    return this.withSubtitleTask((options.recording || options).cleanPath,
+      onChild => this.prepareSubtitleExportNow(options, onChild));
+  }
+
+  async prepareSubtitleExportNow(options, onChild) {
     let recording = this.normalizeRecording(options.recording || options);
     if (!recording) {
       throw new Error('请选择录像文件。');
@@ -12292,6 +12322,7 @@ try {
     const avatarMode = normalizeBurnAvatarMode(options.avatarMode ?? this.settings.burnAvatarMode);
     const suffix = createClipDanmakuAssSuffix(startTime, endTime, overlayMode, danmakuArea);
     const assets = await this.generateSubtitleAssets(recording, {
+      onChild,
       overlayMode,
       danmakuArea,
       stylePreset,
@@ -12314,19 +12345,53 @@ try {
     };
   }
 
-  async prepareSceneTracks(options = {}) {
+  prepareSceneTracks(options = {}) {
+    return this.withSubtitleTask((options.recording || options).cleanPath,
+      onChild => this.prepareSceneTracksNow(options, onChild));
+  }
+
+  async prepareSceneTracksNow(options, onChild) {
     let recording = this.normalizeRecording(options.recording || options);
     if (!recording) throw new Error('请选择录像文件。');
     recording = this.hydrateRecordingFromLibrary(recording);
     if (recording.valid === false) throw new Error('这个录像文件未通过完整性检查。');
     this.assertExportSourcePath(recording.cleanPath);
-    if (!(await isExistingFile(recording.cleanPath))) throw new Error('源视频不存在：' + recording.cleanPath);
-    const mediaInfo = await probeMediaFileInfo(this.ffmpegPath, recording.cleanPath);
+    if (options.remuxPath) {
+      this.assertDerivedMediaPath(recording.cleanPath, options.remuxPath);
+      if (!this.isPathInRecordingLibrary(options.remuxPath) || !/\.mkv$/i.test(options.remuxPath)) {
+        throw businessError('INVALID_EXPORT_PATH', '字幕封装输出必须是录像库内的 MKV 文件。', 400);
+      }
+    }
+    const sourceStat = await fsp.stat(recording.cleanPath).catch(() => null);
+    if (!sourceStat?.isFile()) throw businessError('RECORDING_NOT_FOUND', '源视频不存在或不可读。', 404);
+    const mediaInfo = await probeMediaFileInfo(this.ffmpegPath, recording.cleanPath, { onChild });
+    if (!mediaInfo.videoInfo) throw businessError('RECORDING_INVALID', '源文件没有可用视频流。', 400);
+    let updateMetadata = true;
+    try {
+      const known = this.recordings.some(row => mediaPathKey(row.cleanPath) === mediaPathKey(recording.cleanPath));
+      if (known) {
+        await readRecordingMetadata(recording.cleanPath, sourceStat, { strictMetadata: true });
+      } else {
+        // A manually entered recording may have aged out of the bounded
+        // library. Preserve its provenance before rewriting the sidecar.
+        const stored = await readRecordingCandidate(recording.cleanPath, sourceStat, this.settings.outputDir,
+          { strictMetadata: true, ffmpegPath: this.ffmpegPath, mediaInfo });
+        recording = this.normalizeRecording({ ...stored, danmakuPath: recording.danmakuPath, cssPath: recording.cssPath });
+      }
+    } catch (error) {
+      updateMetadata = false;
+      this.log('warn', '已有录像信息无法核对，保留原元数据文件：' + error.message);
+    }
+    recording.scenePath = deriveSceneGraphPath(recording.cleanPath);
+    recording.fileSize = sourceStat.size;
     const durationSec = await this.resolveRecordingDuration(recording, mediaInfo);
     if (durationSec > 0) recording.durationSec = durationSec;
     if (mediaInfo.videoInfo) recording.videoInfo = mediaInfo.videoInfo;
     const stylePreset = this.resolveSceneGraphStylePreset(options.stylePreset || this.settings.sceneGraphDefaultStyle);
     const result = await this.generateSceneAssTracks(recording, {
+      onChild,
+      includeGraph: false,
+      sourceSnapshot: mediaSourceSnapshot(recording.cleanPath, sourceStat),
       stylePreset,
       presets: SCENE_STYLE_PRESETS,
       overlayMode: normalizeBurnOverlayMode(options.overlayMode || this.settings.burnOverlayMode),
@@ -12340,12 +12405,17 @@ try {
     recording.scenePath = result.scenePath;
     recording.sceneStatus = 'ready';
     recording.sceneEventCount = result.eventCount;
-    this.rememberRecording(
-      { id: recording.roomId, title: recording.roomTitle, anchor: recording.anchor },
-      recording
-    );
-    await this.writeRecordingMetadata(recording).catch(() => {});
-    await this.saveStore();
+    recording.eventCount ||= result.eventCount;
+    if (updateMetadata) {
+      this.rememberRecording(
+        { id: recording.roomId, title: recording.roomTitle, anchor: recording.anchor },
+        recording
+      );
+      await this.writeRecordingMetadata(recording).catch(error => {
+        this.log('warn', '字幕已生成，但录像元数据未能保存：' + error.message);
+      });
+      await this.saveStore();
+    }
     this.log('success', 'Scene Graph 已生成四套 ASS 轨，并已快速封装 MKV：' + path.basename(result.remuxPath || result.scenePath));
     return {
       ok: true,
@@ -12360,19 +12430,23 @@ try {
   }
 
   async createExportQueueItem(options = {}) {
+    if (options.preciseCut !== undefined && typeof options.preciseCut !== 'boolean') {
+      throw businessError('INVALID_REQUEST', '精确剪辑选项必须是布尔值。', 400);
+    }
     let recording = this.normalizeRecording(options.recording || options);
     if (!recording) {
       throw new Error('请选择录像文件。');
     }
+    this.assertExportSourcePath(recording.cleanPath);
     recording = this.hydrateRecordingFromLibrary(recording);
     recording = await this.hydrateRecordingTimingFromSidecar(recording);
     if (recording.valid === false) {
-      throw new Error(`这个录像文件未通过完整性检查：${recording.validReason || '没有检测到可用视频流'}`);
+      throw businessError('RECORDING_INVALID', `这个录像文件未通过完整性检查：${recording.validReason || '没有检测到可用视频流'}`, 400);
     }
-    this.assertExportSourcePath(recording.cleanPath);
-    if (!(await isExistingFile(recording.cleanPath))) {
-      throw new Error(`源视频不存在：${recording.cleanPath}`);
-    }
+    const stat = await fsp.stat(recording.cleanPath).catch(() => null);
+    if (!stat?.isFile()) throw businessError('RECORDING_NOT_FOUND', '源视频不存在或不可读。', 404);
+    const sourceSnapshot = mediaSourceSnapshot(recording.cleanPath, stat);
+    recording.fileSize = stat.size;
     const mode = normalizeExportMode(options.mode);
     const requestedCodec = mode === 'burn' ? normalizeBurnCodec(options.codec || this.settings.burnCodec) : '';
     const overlayMode = normalizeBurnOverlayMode(options.overlayMode || this.settings.burnOverlayMode);
@@ -12397,14 +12471,14 @@ try {
       options.outputPath ||
         deriveClipPath(recording.cleanPath, outputDir, mode === 'clean' ? 'clean' : overlayMode, startTime, endTime)
     );
-    this.assertExportOutputPath(outputDir, outputPath);
+    this.assertExportOutputPath(outputDir, outputPath, recording.cleanPath);
     await this.ensureDirectoryReady(outputDir, { label: '剪辑输出目录' });
     const id = crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const startTimeText = formatFfmpegSeconds(startTime);
     const endTimeText = formatFfmpegSeconds(endTime);
     const item = {
       id,
-      label: `${mode === 'clean' ? '纯净' : '烧录'}片段：${path.basename(recording.cleanPath)}`,
+      label: `${mode === 'burn' ? '烧录片段' : options.preciseCut ? '精确剪辑' : '纯净片段'}：${path.basename(recording.cleanPath)}`,
       mode,
       cleanPath: recording.cleanPath,
       outputPath,
@@ -12418,6 +12492,8 @@ try {
         // task is finally dequeued and rendered.
         recording,
         mode,
+        sourceSnapshot,
+        preciseCut: mode === 'clean' && options.preciseCut === true,
         cleanPath: recording.cleanPath,
         danmakuPath: options.danmakuPath || recording.danmakuPath,
         cssPath: options.cssPath || recording.cssPath,
@@ -12439,16 +12515,29 @@ try {
   }
 
   async listExportedClips() {
-    return discoverExportedClips(this.settings.outputDir, this.recordings);
+    const root = this.settings.outputDir;
+    const recordings = this.recordings;
+    const status = this.exportProgress?.status;
+    const pending = this.exportListing;
+    if (pending && pending.root === root && pending.recordings === recordings &&
+        pending.progress === this.exportProgress && pending.status === status) return pending.promise;
+    const promise = discoverExportedClips(root, recordings, { ffmpegPath: this.ffmpegPath });
+    this.exportListing = { root, recordings, progress: this.exportProgress, status, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this.exportListing?.promise === promise) this.exportListing = null;
+    }
   }
 
   async exportClip(options = {}) {
     const { item, recording, mode, outputPath } = await this.createExportQueueItem(options);
+    if (this.draining) throw businessError('SERVICE_DRAINING', '服务正在退出，不能开始新的导出。', 409);
     this.assertExportSourcePath(recording.cleanPath);
     this.exportQueue.push(item);
     const queuePosition = this.exportQueue.length;
     this.log('info', `已加入导出队列 #${queuePosition}：${item.label} -> ${path.basename(outputPath)}`);
-    this.emitState();
+    this.markMediaJobDirty();
     this.pumpExportQueue();
     return {
       ok: true,
@@ -12474,7 +12563,7 @@ try {
   async queueSceneMuxRecovery(id) {
     const recovery = await readRecovery(this.getSceneMuxRecoveryDirectory(), id);
     this.assertExportSourcePath(recovery.cleanPath);
-    this.assertExportOutputPath(path.dirname(recovery.finalOutputPath), recovery.finalOutputPath);
+    this.assertExportOutputPath(path.dirname(recovery.finalOutputPath), recovery.finalOutputPath, recovery.cleanPath);
     const reason = await checkRecoveryFiles(recovery);
     if (reason) throw businessError('SCENE_MUX_RECOVERY_UNAVAILABLE', reason, 409);
     if (this.exportQueue.some(item => item.recoveryId === id) || this.activeExportQueueItem?.recoveryId === id) {
@@ -12490,18 +12579,18 @@ try {
     };
     this.exportQueue.push(item);
     this.log('info', `已加入仅封装恢复队列：${path.basename(recovery.finalOutputPath)}；复用已烧录视频，不重新渲染。`);
-    this.emitState();
+    this.markMediaJobDirty();
     this.pumpExportQueue();
     return { ok: true, queued: true, queueId: item.id, outputPath: item.outputPath };
   }
 
   pumpExportQueue() {
-    if (this.exportQueueRunning || this.exportProcess || this.exportProgress?.status === 'running') {
+    if (this.draining || this.exportQueueRunning || this.exportProcess || this.exportProgress?.status === 'running') {
       return;
     }
     const item = this.exportQueue[0];
     if (!item) {
-      this.emitState();
+      this.markMediaJobDirty();
       return;
     }
     this.exportQueueRunning = true;
@@ -12516,63 +12605,62 @@ try {
         ? Math.max(0, queuedEndTime - queuedStartTime)
         : 0
     });
+    capabilityProgress.id = item.id;
     capabilityProgress.stageLabel = '正在完成启动硬件探测';
     capabilityProgress.message = '正在完成启动硬件探测，导出将在探测完成后自动开始';
     this.exportProgress = capabilityProgress;
-    this.emitState();
+    this.markMediaJobDirty();
     setImmediate(async () => {
       let lease = null;
-      let exportStarted = false;
+      const checkCancellation = () => {
+        if (this.draining || this.cancelledExportQueueIds.has(item.id)) {
+          throw Object.assign(new Error('导出已取消。'), { code: 'BR2K_MEDIA_CANCELLED' });
+        }
+      };
       const removeWaitingItem = () => {
         const index = this.exportQueue.findIndex((candidate) => candidate.id === item.id);
         if (index >= 0) {
           this.exportQueue.splice(index, 1);
-          this.emitState();
+          this.markMediaJobDirty();
         }
       };
       try {
-        if (this.cancelledExportQueueIds.has(item.id)) {
-          if (this.exportProgress?.id === capabilityProgress.id) {
-            finishFfmpegJobProgress(this.exportProgress, 'cancelled', '已取消等待硬件探测的导出');
-          }
-          return;
-        }
+        checkCancellation();
         await this.waitForRuntimeCapabilities();
-        if (this.cancelledExportQueueIds.has(item.id)) {
-          if (this.exportProgress?.id === capabilityProgress.id) {
-            finishFfmpegJobProgress(this.exportProgress, 'cancelled', '已取消等待硬件探测的导出');
-          }
-          return;
-        }
+        checkCancellation();
+        capabilityProgress.stageLabel = '等待媒体资源';
+        capabilityProgress.message = '已完成硬件探测，正在等待录制或其他媒体任务释放资源';
+        this.markMediaJobDirty();
         const recoveryOnly = Boolean(item.recoveryId);
         const codec = recoveryOnly ? '' : this.chooseBurnCodec(item.request.codec || this.settings.burnCodec);
+        const cleanClipCodec = item.mode === 'clean' &&
+          (item.request.preciseCut || (queuedStartTime > 0 && getContainerFromPath(item.outputPath) === 'mkv'))
+          ? this.getCleanClipCodec(item.request.recording?.videoInfo) : '';
         if (item.mode === 'burn' && !recoveryOnly) this.requireAvailableBurnCodec(codec, '片段烧录');
         lease = await this.mediaJobs.acquire({
           id: item.id,
           type: 'export',
-          ...(item.mode === 'clean' || recoveryOnly
+          ...(cleanClipCodec
+            ? this.getTranscodeResourcePlan(cleanClipCodec, item.request.recording?.videoInfo, { cpuComposite: true })
+            : item.mode === 'clean' || recoveryOnly
             ? { resources: ['diskRead', 'diskWrite'], resourceCosts: { diskRead: 2, diskWrite: 2 } }
             : this.getTranscodeResourcePlan(codec, item.request.recording?.videoInfo,
               { gpuComposite: true, cpuComposite: !isJetsonGstreamerCodec(codec) })),
           cancel: () => this.cancelExportClip().catch(() => {})
         });
-        if (this.cancelledExportQueueIds.has(item.id)) {
-          lease.release();
-          lease = null;
-          return;
-        }
-        exportStarted = true;
-        const onProgressCreated = () => {
+        checkCancellation();
+        const onProgressCreated = progress => {
+          if (progress) progress.id = item.id;
           removeWaitingItem();
           if (this.cancelledExportQueueIds.has(item.id)) this.exportCancelRequested = true;
         };
         if (recoveryOnly) await this.runSceneMuxRecovery(item.recoveryId, { onProgressCreated });
-        else await this.runExportClipNow({ ...item.request, codec, onProgressCreated });
+        else await this.runExportClipNow({ ...item.request, codec, cleanClipCodec, onProgressCreated });
       } catch (error) {
         const cancelled = this.cancelledExportQueueIds.has(item.id) || ['BR2K_MEDIA_CANCELLED', 'MEDIA_JOB_CANCELLED'].includes(error.code);
         const detail = item.recoveryId ? compactLogLine(error.message || String(error)) : error.message || String(error);
         this.log(cancelled ? 'info' : 'error', cancelled ? `已取消导出队列任务：${item.label}` : `导出队列任务失败：${item.label}，${detail}`);
-        if (this.exportProgress?.id === capabilityProgress.id) {
+        if (this.exportProgress === capabilityProgress) {
           finishFfmpegJobProgress(this.exportProgress, cancelled ? 'cancelled' : 'error', cancelled ? '导出已取消' : `导出启动失败：${error.message || String(error)}`);
         }
       } finally {
@@ -12583,10 +12671,8 @@ try {
           this.activeExportQueueItem = null;
         }
         this.exportQueueRunning = false;
-        if (!exportStarted && this.exportCancelRequested) {
-          this.exportCancelRequested = false;
-        }
-        this.emitState();
+        this.exportCancelRequested = false;
+        this.markMediaJobDirty();
         if (this.exportQueue.length > 0) {
           this.pumpExportQueue();
         }
@@ -12597,7 +12683,7 @@ try {
   async runSceneMuxRecovery(id, { onProgressCreated } = {}) {
     const recovery = await readRecovery(this.getSceneMuxRecoveryDirectory(), id);
     this.assertExportSourcePath(recovery.cleanPath);
-    this.assertExportOutputPath(path.dirname(recovery.finalOutputPath), recovery.finalOutputPath);
+    this.assertExportOutputPath(path.dirname(recovery.finalOutputPath), recovery.finalOutputPath, recovery.cleanPath);
     const reason = await checkRecoveryFiles(recovery);
     if (reason) throw businessError('SCENE_MUX_RECOVERY_UNAVAILABLE', reason, 409);
     const sceneDir = path.dirname(recovery.concatPath);
@@ -12669,7 +12755,7 @@ try {
       setFfmpegJobPhase(progress, 'verify', { stageLabel: '正在验证恢复成片' });
       this.emitState('mediaJob');
       const info = await probeMediaFileInfo(this.ffmpegPath, attemptPath, { timeoutMs: 15000 });
-      if (!info.videoInfo || (await getFileSize(attemptPath)) < 32 * 1024) throw new Error('封装恢复成片没有有效视频流。');
+      if (!info.videoInfo || !(await hasUsableVideoPayload(this.ffmpegPath, attemptPath))) throw new Error('封装恢复成片没有有效视频流。');
       if (recovery.includeAudio && !info.audioInfo) throw new Error('封装恢复成片缺少预期的源音频。');
       const timing = await probeMediaTimelineInfo(this.ffmpegPath, attemptPath, info, { timeoutMs: 30000 });
       if (!assessSceneExportTimeline(timing, recovery.duration, recovery.verification.fps).ok) {
@@ -13018,6 +13104,8 @@ try {
     const checkpoint = useCudaSceneRenderer && finalOutputPath ? await openSceneChunkCheckpoint({
       root: path.join(path.dirname(this.lastExportDiagnosticPath), 'export-chunks'), cleanPath, finalOutputPath, graph,
       settings: { codec, crf, fps, width, height, sourceCodec, sourceFrameRate, startTime, duration, decoder: decoder?.value,
+        ...(graph.objects.some(object => object.props?.textKeyframes?.length || object.animations?.some(a => a.type === 'Fade'))
+          ? { animationRevision: 2 } : {}),
         leadingVideoPaddingSec, leadingAudioPaddingSec, includeAudio, copyAudio, outputContainer }, isCancelled,
       onVerify: (index, total) => onStage?.(`正在校验可复用烧录分段 ${index}/${total}`)
     }) : null;
@@ -13775,6 +13863,7 @@ try {
 
   async runSceneGraphClipExport({
     recording,
+    sourceSnapshot,
     burnCodec,
     burnCrf,
     overlayMode,
@@ -13880,7 +13969,10 @@ try {
               if (/error|failed|invalid|CUDA 解码上下文重建/i.test(entry)) sceneWarnings.write(compactLogLine(entry));
             }
           },
-          onChild: (child) => { this.exportProcess = child; },
+          onChild: (child) => {
+            this.exportProcess = child;
+            if (child && this.exportCancelRequested) requestFfmpegStop(child, { graceful: false, timeoutMs: 1500 });
+          },
           onRenderer: (renderer) => {
             diagnosticContext.scene.renderer = renderer;
             progress.activePipeline.sceneRenderer = renderer;
@@ -14268,7 +14360,7 @@ try {
       setExportPhase?.('verify', { stageLabel: '正在验证输出' });
       setExportStage('正在验证并完成 Scene Graph 导出');
       const exportedMediaInfo = await probeMediaFileInfo(this.ffmpegPath, temporaryOutputPath, { timeoutMs: 15000 });
-      if (!exportedMediaInfo.videoInfo || (await getFileSize(temporaryOutputPath)) < 32 * 1024) {
+      if (!exportedMediaInfo.videoInfo || !(await hasUsableVideoPayload(this.ffmpegPath, temporaryOutputPath))) {
         throw new Error('Scene Graph 导出临时输出未通过视频流与文件大小验证。');
       }
       const outputTiming = await probeMediaTimelineInfo(this.ffmpegPath, temporaryOutputPath, exportedMediaInfo, {
@@ -14293,7 +14385,9 @@ try {
       });
       throwIfExportCancelled();
       try {
-        await atomicReplaceFile(temporaryOutputPath, outputPath, { isCancelled: () => this.exportCancelRequested });
+        await atomicReplaceFile(temporaryOutputPath, outputPath, {
+          isCancelled: () => this.exportCancelRequested, sources: [sourceSnapshot]
+        });
       } catch (error) {
         if (!this.exportCancelRequested && (temporaryOutputPath.startsWith(sceneDirectory + path.sep) ||
             mediaDirectory && temporaryOutputPath.startsWith(mediaDirectory + path.sep))) {
@@ -14402,13 +14496,14 @@ try {
     if (!recording) {
       throw new Error('请选择录像文件。');
     }
+    this.assertExportSourcePath(recording.cleanPath);
+    await verifyMediaSource(options.sourceSnapshot);
     recording = this.hydrateRecordingFromLibrary(recording);
     recording = await this.hydrateRecordingTimingFromSidecar(recording);
     if (recording.valid === false) {
       throw new Error(`这个录像文件未通过完整性检查：${recording.validReason || '没有检测到可用视频流'}`);
     }
-    this.assertExportSourcePath(recording.cleanPath);
-    if (!(await isExistingFile(recording.cleanPath))) {
+    if (!options.sourceSnapshot && !(await isExistingFile(recording.cleanPath))) {
       throw new Error(`源视频不存在：${recording.cleanPath}`);
     }
     const mode = normalizeExportMode(options.mode);
@@ -14423,7 +14518,7 @@ try {
     const avatarMode = normalizeBurnAvatarMode(options.avatarMode ?? this.settings.burnAvatarMode);
     const startTime = parseTimeInput(options.startTime ?? options.start);
     let endTime = parseTimeInput(options.endTime ?? options.end);
-    const mediaInfo = await probeMediaFileInfo(this.ffmpegPath, recording.cleanPath);
+    const mediaInfo = await probeMediaFileInfo(this.ffmpegPath, recording.cleanPath, { readFrameClock: true });
     const durationSec = await this.resolveRecordingDuration(recording, mediaInfo);
     if (durationSec > 0) {
       recording.durationSec = durationSec;
@@ -14474,8 +14569,14 @@ try {
       options.outputPath ||
       deriveClipPath(recording.cleanPath, outputDir, mode === 'clean' ? 'clean' : overlayMode, startTime, endTime);
     const outputContainer = getContainerFromPath(outputPath);
-    const temporaryOutputPath = replaceExtension(outputPath, `.tmp.${outputContainer}`);
-    const codecInfo = mode === 'burn' ? this.getBurnCodecInfo(burnCodec) : null;
+    this.assertDerivedMediaPath(recording.cleanPath, outputPath);
+    const temporaryOutputPath = temporaryMediaPath(outputPath);
+    const mkvPreroll = outputContainer === 'mkv' && startTime > 0 &&
+      (!Number.isFinite(actualTimeline.seekVideoPts) || Math.abs(actualTimeline.seekVideoPts - startTime) > 0.001);
+    const needsAccurateCut = mode === 'clean' && (options.preciseCut === true || mkvPreroll);
+    const cleanClipCodec = needsAccurateCut
+      ? this.requireAvailableBurnCodec(options.cleanClipCodec || this.getCleanClipCodec(mediaInfo.videoInfo), '精确剪辑') : '';
+    const codecInfo = burnCodec || cleanClipCodec ? this.getBurnCodecInfo(burnCodec || cleanClipCodec) : null;
     let decoderInfo = mode === 'burn'
       ? this.getHardwareDecoder(recording.videoInfo || mediaInfo.videoInfo, burnCodec)
       : { value: 'software', label: 'CPU', kind: 'software' };
@@ -14491,12 +14592,12 @@ try {
       roomId: recording.roomId || undefined,
       codec: codecInfo?.value,
       codecKind: codecInfo?.kind,
-        decoder: mode === 'burn' ? decoderInfo.value : undefined,
-        decoderKind: mode === 'burn' ? decoderInfo.kind : undefined,
-        decoderLabel: mode === 'burn' ? decoderInfo.label : undefined,
-        sourceFps: recording.videoInfo?.fps || mediaInfo.videoInfo?.fps,
-        encoderBackend: codecInfo ? this.getEncoderBackendLabel(codecInfo) : '直接封装',
-        avatarCompositeBackend: mode === 'burn' ? '正在准备真实头像' : undefined
+      decoder: codecInfo ? decoderInfo.value : undefined,
+      decoderKind: codecInfo ? decoderInfo.kind : undefined,
+      decoderLabel: codecInfo ? decoderInfo.label : undefined,
+      sourceFps: recording.videoInfo?.fps || mediaInfo.videoInfo?.fps,
+      encoderBackend: codecInfo ? this.getEncoderBackendLabel(codecInfo) : '直接封装',
+      avatarCompositeBackend: mode === 'burn' ? '正在准备真实头像' : undefined
     });
     const setExportStage = (stage) => {
       if (this.exportProgress?.id !== progress.id || progress.status !== 'running') return;
@@ -14533,6 +14634,7 @@ try {
     if (mode === 'burn' && SCENE_STYLE_PRESETS.includes(stylePreset)) {
       return this.runSceneGraphClipExport({
         recording,
+        sourceSnapshot: options.sourceSnapshot,
         burnCodec,
         burnCrf,
         overlayMode,
@@ -14579,13 +14681,20 @@ try {
       await fsp.rm(temporaryOutputPath, { force: true }).catch(() => {});
       throwIfExportCancelled();
     if (mode === 'clean') {
-      args = createClipCopyArgs({
+      const clipOptions = {
         cleanPath: recording.cleanPath,
         outputPath: temporaryOutputPath,
         startTime,
         duration,
         container: outputContainer
-      });
+      };
+      if (needsAccurateCut) {
+        this.log('info', options.preciseCut ? '精确剪辑已开启，正在转码所选范围。' : 'MKV 入点没有对齐关键帧，仅转码选定范围，保留准确入点。');
+        args = createAccurateClipArgs({ ...clipOptions, codec: cleanClipCodec, sourceCodec: mediaInfo.videoInfo?.codec,
+          fps: mediaInfo.videoInfo?.fps });
+      } else {
+        args = createClipCopyArgs(clipOptions);
+      }
     } else {
       temporaryAssDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-export-ass-'));
       const temporaryAssPath = path.join(temporaryAssDir, 'subtitle.ass');
@@ -14676,7 +14785,7 @@ try {
     this.log(
       'info',
       `开始导出${mode === 'clean' ? '纯净' : '烧录'}片段：${path.basename(outputPath)}${
-        codecInfo ? `（选中的编码器 ${burnCodec}，实际后端 ${this.getEncoderBackendLabel(codecInfo)}）` : ''
+        codecInfo ? `（选中的编码器 ${codecInfo.value}，实际后端 ${this.getEncoderBackendLabel(codecInfo)}）` : ''
       }${
         mode === 'burn'
           ? `，解码后端 ${decoderInfo.kind === 'hardware' ? decoderInfo.label : 'CPU'}，头像合成后端 ${this.getAvatarCompositeBackendLabel(
@@ -14837,10 +14946,13 @@ try {
       setExportPhase('verify', { stageLabel: '正在验证输出' });
       setExportStage('正在验证并完成导出');
       const exportedMediaInfo = await probeMediaFileInfo(this.ffmpegPath, temporaryOutputPath, { timeoutMs: 15000 });
-      if (!exportedMediaInfo.videoInfo || (await getFileSize(temporaryOutputPath)) < 32 * 1024) {
+      if (!exportedMediaInfo.videoInfo || !(await hasUsableVideoPayload(this.ffmpegPath, temporaryOutputPath))) {
         throw new Error('导出临时输出未通过视频流与文件大小验证。');
       }
-      await atomicReplaceFile(temporaryOutputPath, outputPath);
+      throwIfExportCancelled();
+      await atomicReplaceFile(temporaryOutputPath, outputPath, {
+        isCancelled: () => this.exportCancelRequested, sources: [options.sourceSnapshot]
+      });
       if (this.exportProgress?.id === progress.id) {
         finishFfmpegJobProgress(this.exportProgress, 'completed', '片段已导出');
         this.emitState('mediaJob');
@@ -14901,6 +15013,15 @@ try {
   }
 
   async cancelExportClip(expectedJobId = '') {
+    if (expectedJobId && expectedJobId !== this.activeExportQueueItem?.id) {
+      const waiting = this.exportQueue.findIndex(item => item.id === expectedJobId);
+      if (waiting >= 0) {
+        const [removed] = this.exportQueue.splice(waiting, 1);
+        this.log('info', '已取消排队导出：' + removed.label);
+        this.markMediaJobDirty();
+        return this.getState();
+      }
+    }
     if (expectedJobId && (this.exportProgress?.id !== expectedJobId || this.exportProgress?.status !== 'running')) {
       throw businessError('EXPORT_TASK_CHANGED', '当前导出任务已变化，请刷新后操作。', 409);
     }
@@ -15241,16 +15362,22 @@ try {
   hasActiveJobs() {
     return (
       this.mediaJobs.hasActive() ||
+      this.mergeRoomTasks.size > 0 ||
+      this.mergeInFlightGroups.size > 0 ||
+      Boolean(this.hardwareSelfTestPromise) ||
+      this.manualCleanupSourcePaths.size > 0 ||
+      this.subtitleTasks.size > 0 ||
       this.mergeRetryStates.size > 0 ||
       this.recordingSessions.size > 0 ||
+      this.finalizingRecordings.size > 0 ||
       this.recordingStartLocks.size > 0 ||
-      this.reconnectPendingRooms.size > 0 ||
-      this.streamStartRetryRooms.size > 0 ||
+      this.streamStartRetryTimers.size > 0 ||
       this.burnSessions.size > 0 ||
       this.burnQueueRunning ||
       this.burnQueue.length > 0 ||
       Boolean(this.exportProcess) ||
       Boolean(this.exportPreviewProcess) ||
+      Boolean(this.exportPreviewService.pendingRequest) ||
       this.exportQueueRunning ||
       this.exportQueue.length > 0 ||
       Array.from(this.rooms.values()).some(
@@ -15335,6 +15462,7 @@ try {
     this.clearLoginTimer();
     clearTimeout(this.queuedUpdateTimer);
     clearTimeout(this.autoUpdateTimer);
+    clearTimeout(this.desktopCudaConformanceTimer);
     if (this.pathPickerProcess) {
       forceKillProcess(this.pathPickerProcess);
       this.pathPickerProcess = null;
@@ -15342,12 +15470,18 @@ try {
     }
     this.pathPickerStarting = false;
     this.roomMonitor.stopAll();
+    this.updateDownloadController?.abort();
+    for (const task of this.subtitleTasks.values()) {
+      if (task.child) requestFfmpegStop(task.child, { graceful: false, timeoutMs: 1500 });
+    }
+    for (const preview of this.previewSessions.values()) preview.close();
+    this.previewSessions.clear();
+    await this.cancelExportPreview({ silent: true });
     this.clearMaintenanceCleanupPlans();
-    for (const timer of this.streamStartRetryTimers.values()) {
+    for (const { timer } of this.streamStartRetryTimers.values()) {
       clearTimeout(timer);
     }
     this.streamStartRetryTimers.clear();
-    this.streamStartRetryRooms.clear();
     for (const retryState of this.mergeRetryStates.values()) {
       clearTimeout(retryState.timer);
     }
@@ -15379,23 +15513,20 @@ try {
       requestFfmpegStop(this.exportProcess, { graceful: false, timeoutMs: 1500 });
     }
     const completion = Promise.all([
-      Promise.allSettled(activeSessions.map((session) => session.completionPromise)),
-      this.mediaJobs.waitForIdle(90_000)
+      Promise.allSettled([...new Set([...activeSessions, ...this.finalizingRecordings])].map((session) => session.completionPromise)),
+      this.mediaJobs.waitForIdle(90_000),
+      Promise.allSettled([...this.subtitleTasks.values()].map(task => task.completion)),
+      this.desktopCudaConformancePromise?.catch(() => {}),
+      this.settingsService.updateQueue
     ]);
-    await Promise.race([
-      completion,
-      new Promise((resolve) => setTimeout(resolve, 90000))
-    ]);
-    const webhookFlush = this.webhookQueueRunning
-      ? new Promise((resolve) => {
-          const check = () => (this.webhookQueueRunning ? setTimeout(check, 100) : resolve());
-          check();
-        })
-      : Promise.resolve();
-    await Promise.race([webhookFlush, new Promise((resolve) => setTimeout(resolve, 5000))]);
-    await this.saveStore().catch((error) => this.log('error', `退出前保存状态失败：${error.message}`));
+    const finished = await withTimeout(completion, 90_000, '媒体任务收尾超时').catch(() => null);
+    await this.exportPreviewService.expireCaptures(Infinity);
+    const webhookDeadline = Date.now() + 5000;
+    while (this.webhookQueueRunning && Date.now() < webhookDeadline) await delay(100);
+    await this.saveStore();
     await this.stateStore.flush();
-    this.log('success', '录像、弹幕和配置状态已完成收尾，可以安全退出。');
+    if (finished?.[1]) this.log('success', '录像、弹幕和配置状态已完成收尾，可以安全退出。');
+    else this.log('warn', '媒体任务收尾超时，未完成的临时录像将在下次启动时检查。');
   }
 
   shutdown() {
@@ -15425,6 +15556,7 @@ function writeText(response, statusCode, text, contentType = 'text/plain; charse
 // 立即 destroy ReadStream，并移除本方法注册的全部监听器；
 // 正常播放完成（response.writableFinished/writableEnded）不会提前 destroy。
 function pipeLocalFileToResponse(filePath, request, response, options = {}) {
+  if (request?.aborted || response?.destroyed || response?.writableEnded) return null;
   const start = Number(options.start);
   const end = Number(options.end);
   const hasRange = Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start;
@@ -15444,8 +15576,6 @@ function pipeLocalFileToResponse(filePath, request, response, options = {}) {
     if (response && typeof response.removeListener === 'function') {
       response.removeListener('close', onResponseClose);
     }
-    stream.removeListener('error', onStreamError);
-    stream.removeListener('close', onStreamClose);
   };
 
   const destroy = () => {
@@ -15473,10 +15603,15 @@ function pipeLocalFileToResponse(filePath, request, response, options = {}) {
     }
     destroy();
   };
-  const onStreamClose = () => cleanup();
+  // A pending filesystem open may still fail after the client aborts. Keep
+  // the error handler until close so the error cannot escape the service.
+  const onStreamClose = () => {
+    stream.removeListener('error', onStreamError);
+    cleanup();
+  };
 
   stream.on('error', onStreamError);
-  stream.on('close', onStreamClose);
+  stream.once('close', onStreamClose);
   if (request && typeof request.on === 'function') {
     request.on('aborted', onAborted);
     request.on('close', onRequestClose);
@@ -15511,15 +15646,15 @@ function hasUsableVideoCanvas(videoInfo) {
   return Number.isFinite(width) && Number.isFinite(height) && width >= 160 && height >= 160 && width <= 16384 && height <= 16384;
 }
 
-async function runAssWorkerJob(payload) {
+async function runAssWorkerJob(payload, onChild) {
   const avatarPlanPath = String(payload.avatarPlanPath || '').trim();
-  const managedServerEntry = String(process.env.BILI_RECORD_SERVER_ENTRY || '').trim();
   try {
     const args = isSingleExecutableRuntime()
       ? ['--ass-worker']
-      : [managedServerEntry || path.join(APP_ROOT, 'src', 'server', 'index.cjs'), '--ass-worker'];
+      : [SERVER_ENTRY, '--ass-worker'];
     const result = await runCapturedProcess(process.execPath, args, {
       input: JSON.stringify(payload),
+      onChild,
       timeoutMs: 180000,
       maxOutputBytes: 256 * 1024
     });

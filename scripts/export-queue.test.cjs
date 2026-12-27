@@ -121,3 +121,143 @@ test('short ASS clips verify the encoded output once without a second service-le
   assert.notEqual(verification.finalPixels, verification.pixels);
   assert.equal(extraCheck.mock.callCount(), 0);
 });
+
+test('a short clean clip between keyframes decodes from the requested in point in MP4 and MKV', async t => {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-long-gop-'));
+  t.after(() => fsp.rm(directory, { recursive: true, force: true }));
+  const service = new LiveRecordService();
+  service.ffmpegPath = ffmpegPath;
+  service.settings.outputDir = directory;
+  const { probeMediaClipTimelineInfo, probeMediaFileInfo } = require('../src/server/shared/helpers.cjs');
+  const run = async args => {
+    const result = await runCapturedProcess(ffmpegPath, ['-v', 'error', '-y', ...args], { timeoutMs: 30000 });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const frame = async (file, time, name) => {
+    const target = path.join(directory, name + '.gray');
+    await run(['-ss', String(time), '-i', file, '-frames:v', '1', '-pix_fmt', 'gray', '-f', 'rawvideo', target]);
+    const bytes = await fsp.readFile(target);
+    assert.equal(bytes.length, 640 * 360, '剪辑必须含可解码的视频画面');
+    return bytes;
+  };
+  const mp4 = path.join(directory, 'long.clean.mp4');
+  const mkv = path.join(directory, 'long.clean.mkv');
+  const unrelated = path.join(directory, 'long.clip_7_7-8_9.clean.tmp.mp4');
+  await fsp.writeFile(unrelated, 'unrelated previous output');
+  await run(['-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=30:d=10',
+    '-f', 'lavfi', '-i', 'sine=d=10', '-g', '150', '-keyint_min', '150', '-sc_threshold', '0',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', mp4]);
+  await run(['-i', mp4, '-c', 'copy', mkv]);
+  for (const cleanPath of [mp4, mkv]) {
+    const source = await probeMediaFileInfo(ffmpegPath, cleanPath);
+    const clock = await probeMediaClipTimelineInfo(ffmpegPath, cleanPath, 7.7, 1.2, source);
+    assert.ok(clock.videoPacketCount > 20 && clock.audioPacketCount > 20, JSON.stringify(clock));
+    assert.ok(Math.abs(clock.firstVideoPts - 7.7) < 0.04, JSON.stringify(clock));
+    assert.ok(Math.abs(clock.firstAudioPts - 7.7) < 0.04);
+    assert.ok(Math.abs(clock.seekVideoPts - 5) < 0.04);
+    const result = await service.runExportClipNow({ mode: 'clean', cleanPath, startTime: 7.7, endTime: 8.9 });
+    assert.equal(result.ok, true);
+    const media = await probeMediaFileInfo(ffmpegPath, result.outputPath);
+    assert.ok(media.videoInfo && media.audioInfo);
+    assert.ok(Math.abs(media.durationSec - 1.2) < 0.2, JSON.stringify(media));
+    const expected = await frame(cleanPath, 7.7, 'source');
+    const actual = await frame(result.outputPath, 0, 'actual');
+    const delta = actual.reduce((total, value, i) => total + Math.abs(value - expected[i]), 0) / actual.length;
+    assert.ok(delta < (cleanPath === mp4 ? 0.01 : 3), '首帧内容偏离入点 ' + delta);
+    assert.equal(service.exportProgress.codec, cleanPath === mp4 ? '' : 'libx264');
+  }
+  const queued = await service.exportClip({ mode: 'clean', cleanPath: mp4, startTime: 7.7, endTime: 8.9, preciseCut: true });
+  await waitFor(() => !service.exportQueueRunning, 30000);
+  assert.equal(service.exportProgress.status, 'completed', service.exportProgress.message);
+  assert.equal(service.exportProgress.codec, 'libx264');
+  const precise = await probeMediaFileInfo(ffmpegPath, queued.outputPath);
+  assert.ok(precise.videoInfo && precise.audioInfo && Math.abs(precise.durationSec - 1.2) < 0.04);
+  const decoded = await runCapturedProcess(ffmpegPath, ['-v', 'error', '-i', queued.outputPath,
+    '-map', '0:v:0', '-f', 'framecrc', '-'], { timeoutMs: 20000 });
+  assert.equal(decoded.status, 0, decoded.stderr);
+  assert.equal(decoded.stdout.split(/\r?\n/).filter(line => line.startsWith('0,')).length, 36);
+  for (const index of [0, 35]) {
+    const expected = await frame(mp4, 7.7 + index / 30, 'reference-' + index);
+    const actual = await frame(queued.outputPath, index / 30, 'precise-' + index);
+    const delta = actual.reduce((total, value, i) => total + Math.abs(value - expected[i]), 0) / actual.length;
+    assert.ok(delta < 3, `精确剪辑第 ${index + 1} 帧偏离原画面 ${delta}`);
+  }
+  await assert.rejects(service.exportClip({ mode: 'clean', cleanPath: mp4, startTime: 1, endTime: 2, preciseCut: 'false' }),
+    { code: 'INVALID_REQUEST' });
+  assert.equal(await fsp.readFile(unrelated, 'utf8'), 'unrelated previous output');
+});
+
+test('an export waiting for resources cannot use a different file moved onto the same path', async t => {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-queue-replacement-'));
+  t.after(() => fsp.rm(directory, { recursive: true, force: true }));
+  const service = new LiveRecordService();
+  service.settings.outputDir = directory;
+  service.ffmpegPath = ffmpegPath;
+  const cleanPath = path.join(directory, 'original.clean.mp4');
+  const outputPath = path.join(directory, 'original.clip_0-2.clean.mp4');
+  const sample = path.join(__dirname, '../assets/jetson-self-test/h264-sample.mp4');
+  await fsp.copyFile(sample, cleanPath);
+  await fsp.writeFile(outputPath, 'verified earlier result');
+  const release = service.mediaJobs.registerExternal({ id: 'capture', type: 'recording' });
+  await service.exportClip({ mode: 'clean', cleanPath, outputPath, startTime: 0, endTime: 2 });
+  await waitFor(() => service.mediaJobs.snapshot().some(job => job.type === 'export' && job.status === 'queued'));
+  await fsp.rename(cleanPath, path.join(directory, 'moved.clean.mp4'));
+  await fsp.copyFile(sample, cleanPath);
+  release();
+  await waitFor(() => !service.exportQueueRunning);
+  assert.equal(service.exportProgress.status, 'error');
+  assert.match(service.exportProgress.message, /源文件已变化/);
+  assert.equal(await fsp.readFile(outputPath, 'utf8'), 'verified earlier result');
+  assert.equal(service.mediaJobs.hasActive(), false);
+});
+
+test('clip, burn and subtitle outputs cannot overwrite a source or merged recording', async t => {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-output-guard-'));
+  t.after(() => fsp.rm(directory, { recursive: true, force: true }));
+  const service = new LiveRecordService();
+  service.settings.outputDir = directory;
+  const cleanPath = path.join(directory, 'file.clean.mp4');
+  const other = path.join(directory, 'another.merged.mkv');
+  await fsp.writeFile(cleanPath, 'original');
+  await fsp.writeFile(other, 'merged');
+  service.rooms.set('1', { id: '1', currentRecording: { cleanPath, danmakuPath: 'file.danmaku.jsonl' } });
+  for (const outputPath of [cleanPath, other]) {
+    await assert.rejects(service.exportClip({ cleanPath, outputPath, mode: 'clean', startTime: 0, endTime: 1 }),
+      { code: 'OUTPUT_CONFLICT' });
+    await assert.rejects(service.startBurnDanmaku('1', { outputPath }), { code: 'OUTPUT_CONFLICT' });
+    await assert.rejects(service.prepareSceneTracks({ cleanPath, remuxPath: outputPath }), { code: 'OUTPUT_CONFLICT' });
+  }
+  assert.equal(service.exportQueue.length, 0);
+  assert.equal(service.burnQueue.length, 0);
+  assert.equal(await fsp.readFile(cleanPath, 'utf8'), 'original');
+  assert.equal(await fsp.readFile(other, 'utf8'), 'merged');
+});
+
+test('cancellation as a lease is granted cannot leave a running placeholder blocking the next export', async () => {
+  const service = new LiveRecordService();
+  const started = [];
+  service.exportQueue = ['first', 'second', 'third'].map(id => ({
+    id, label: id, request: { name: id }, mode: 'clean', outputPath: id + '.clip_0-1.clean.mp4',
+    cleanPath: id + '.clean.mp4', startTime: '0', endTime: '1'
+  }));
+  const acquire = service.mediaJobs.acquire.bind(service.mediaJobs);
+  service.mediaJobs.acquire = async job => {
+    const lease = await acquire(job);
+    if (job.id === 'first') await service.cancelExportClip(job.id);
+    return lease;
+  };
+  service.runExportClipNow = async options => {
+    started.push(options.name);
+    options.onProgressCreated(service.exportProgress);
+    service.exportProgress.status = 'completed';
+  };
+  service.pumpExportQueue();
+  await service.cancelExportClip('third');
+  assert.equal(service.exportCancelRequested, false);
+  await waitFor(() => !service.exportQueueRunning);
+  assert.deepEqual(started, ['second']);
+  assert.equal(service.exportQueue.length, 0);
+  assert.equal(service.cancelledExportQueueIds.size, 0);
+  assert.equal(service.exportCancelRequested, false);
+  assert.equal(service.mediaJobs.hasActive(), false);
+});

@@ -6,11 +6,13 @@ const path = require('node:path');
 const ffmpeg = require('ffmpeg-static');
 const {BufferedJsonlWriter} = require('../src/server/recording/jsonl-writer.cjs');
 const {LiveRecordService} = require('../src/server/app/service.cjs');
-const {runCapturedProcess,parseFfmpegInputProtocols,probeMediaFirstVideoPacket} = require('../src/server/shared/helpers.cjs');
+const {runCapturedProcess,parseFfmpegInputProtocols,probeMediaFirstVideoPacket, isRecordingFileLikelyPlayable,
+  discoverRecordingFiles} = require('../src/server/shared/helpers.cjs');
 
 function app() {
   const service = new LiveRecordService();
   service.log=()=>{}; service.emitState=()=>{}; service.saveStore=async()=>{};
+  service.notify=()=>{};
   service.ffmpegPath=ffmpeg;
   service.rooms.set('1',{id:'1',realRoomId:'1',liveStatus:1,monitoring:true,autoRecord:true});
   service.fetchRoomInfo=async()=>service.rooms.get('1');
@@ -73,12 +75,82 @@ test('old export cancellation cannot affect a newer task, and idle cancel leaves
 
 test('stopping between reconnect attempts releases the recording intent immediately', async () => {
   const service=app();const room=service.rooms.get('1');
-  room.recordingState='reconnecting';service.reconnectPendingRooms.add('1');
+  service.scheduleStreamRetry(room, { streamReconnect: true, streamReconnectAttempt: 1 }, { reconnect: true });
+  assert.equal(room.recordingState, 'reconnecting');
+  assert.equal(service.isRoomRecording(room),true);
   await service.stopRecording('1');
-  assert.equal(service.reconnectPendingRooms.has('1'),false);
+  assert.equal(service.streamStartRetryTimers.has('1'),false);
   assert.equal(service.isRoomRecording(room),false);
   assert.equal(room.recordingState,'completed');
   assert.equal(room.recordingManuallyStopped,true);
+});
+
+test('an offline transition closes only its own reconnect group and does not wake it on the next broadcast', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const service = app();
+  const room = service.rooms.get('1');
+  const previous = { liveSessionId: 'previous', mergeGroup: 'group', mergeSequence: 0, cleanPath: 'previous.clean.mp4' };
+  service.rememberRecording(room, previous);
+  const finalized = [];
+  service.finalizeReconnectGroup = async (_room, group, row) => { finalized.push([group, row.cleanPath]); };
+  const starts = [];
+  service.startRecording = async (_id, _auto, options) => { starts.push(options.liveSessionId); };
+  const schedule = liveSessionId => service.scheduleStreamRetry(room, {
+    ...previous, liveSessionId, streamReconnect: true, streamReconnectAttempt: 1
+  }, { reconnect: true });
+  schedule('previous');
+  await service.applyDetectedLiveStatus(room, 0, 'test');
+  assert.equal(service.isRoomRecording(room), false);
+  assert.deepEqual(finalized, [['group', 'previous.clean.mp4']]);
+  room.liveStatus = 1;
+  schedule('next');
+  t.mock.timers.tick(2000);
+  assert.deepEqual(starts, ['next']);
+  service.roomMonitor.stopAll();
+});
+
+test('disable or shutdown during automatic selection prevents spawn and cancels pending stream retries', async () => {
+  for (const action of ['disable', 'stop-monitor', 'offline', 'shutdown']) {
+    const service = app();
+    const room = service.rooms.get('1');
+    const stream = Promise.withResolvers();
+    let touched = false;
+    service.resolvePlayStream = () => stream.promise;
+    service.ensureRecordingOutputRootReady = async () => { touched = true; throw new Error('unexpected startup'); };
+    const start = service.startRecording(room.id, true);
+    if (action === 'disable') await service.setAutoRecord(room.id, false);
+    if (action === 'stop-monitor') await service.setMonitoring(room.id, false);
+    if (action === 'offline') await service.applyDetectedLiveStatus(room, 0, 'fixture');
+    if (action === 'shutdown') service.draining = true;
+    stream.resolve({ url: 'https://example.test/live.flv' });
+    await start;
+    assert.equal(touched, false, action);
+    assert.equal(service.isRoomRecording(room), false, action);
+    service.roomMonitor.stopAll();
+  }
+  const service = app();
+  const room = service.rooms.get('1');
+  service.scheduleStreamRetry(room);
+  assert.equal(service.isRoomRecording(room), true);
+  await service.setAutoRecord(room.id, false);
+  assert.equal(service.streamStartRetryTimers.size, 0);
+  assert.equal(service.isRoomRecording(room), false);
+  assert.equal(room.recordingState, 'completed');
+});
+
+test('failed finalization always releases the capture slot and makes the room usable again', async () => {
+  const service = app();
+  const session = {
+    roomId: '1', stopping: true, startedAt: Date.now(), eventStream: { end: cb => cb() },
+    releaseMediaJob: service.mediaJobs.registerExternal({ id: 'capture:1', type: 'recording' })
+  };
+  service.recordingSessions.set('1', session);
+  service.flushAvatarCapture = async () => { throw new Error('storage disconnected'); };
+  await assert.rejects(service.finishRecording('1', session, 1, null), /storage disconnected/);
+  assert.equal(service.recordingSessions.size, 0);
+  assert.equal(service.finalizingRecordings.size, 0);
+  assert.equal(service.hasActiveJobs(), false);
+  assert.equal(service.rooms.get('1').recordingState, 'failed');
 });
 
 test('finishing an old recording retains its original title after the live room changes', () => {
@@ -140,4 +212,52 @@ test('failed MP4 publish restores existing output and retains the source capture
     assert.deepEqual(await fsp.readFile(output),previous);
     assert.deepEqual(await fsp.readFile(source),before);
   } finally {fsp.rename=rename;await fsp.rm(directory,{recursive:true,force:true});}
+});
+
+test('short static recordings and clips survive capture finalization, recovery and discovery but damaged files do not', async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-static-video-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const service = app();
+  service.settings.outputDir = root;
+  const room = service.rooms.get('1');
+  const capturePath = path.join(root, 'short.recording.mkv');
+  const cleanPath = path.join(root, 'short.clean.mp4');
+  const generated = await runCapturedProcess(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i',
+    'color=black:s=320x180:r=25:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', capturePath]);
+  assert.equal(generated.status, 0, generated.stderr);
+  const size = (await fsp.stat(capturePath)).size;
+  assert.ok(size > 0 && size < 32768);
+  assert.equal(isRecordingFileLikelyPlayable({ fileSize: size, elapsedSec: 2, videoInfo: {} }), false);
+  await fsp.copyFile(capturePath, path.join(root, 'recovered.recording.mkv'));
+  await fsp.writeFile(path.join(root, 'broken.recording.mkv'), Buffer.alloc(size));
+  assert.equal(await service.finalizeRecordingContainer(room, { capturePath, cleanPath,
+    outputContainer: 'mp4', videoInfo: { codec: 'h264' } }), true);
+  const recovered = await service.recoverInterruptedRecordings();
+  assert.equal(recovered.length, 1);
+  assert.equal(path.basename(recovered[0].cleanPath), 'recovered.clean.mp4');
+  const rows = await discoverRecordingFiles(root, { ffmpegPath: ffmpeg });
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(row => row.valid && row.durationSec > 0));
+  await fsp.writeFile(path.join(root, 'broken.clip_0-1.clean.mp4'), Buffer.alloc(size));
+  const outcome = await service.runExportClipNow({ cleanPath, startTime: 0, endTime: 1, mode: 'clean' });
+  assert.ok((await fsp.stat(outcome.outputPath)).size < 32768);
+  const exported = await service.listExportedClips();
+  assert.deepEqual(exported.map(row => row.outputPath), [outcome.outputPath]);
+});
+
+test('a backpressured JSONL writer flushes queued records in order exactly once', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'br2k-jsonl-drain-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'events.jsonl');
+  const dropped = [];
+  const writer = new BufferedJsonlWriter(file, { maxBufferBytes: 1024 * 1024, onDrop: bytes => dropped.push(bytes) });
+  assert.equal(writer.write('a'.repeat(1024 * 1024 + 1)), false);
+  const lines = Array.from({ length: 12500 }, (_, i) => JSON.stringify({ i, text: '弹幕' }) + '\n');
+  for (const line of lines) assert.equal(writer.write(line), true);
+  assert.equal(writer.blocked, true);
+  await Promise.all([new Promise(resolve => writer.end(resolve)), new Promise(resolve => writer.end(resolve))]);
+  assert.deepEqual(dropped, [1024 * 1024 + 1]);
+  assert.equal(await fsp.readFile(file, 'utf8'), lines.join(''));
+  assert.equal(writer.queuedBytes, 0);
+  assert.equal(writer.queue.length, 0);
 });

@@ -1,6 +1,8 @@
 const fsp = require('node:fs/promises');
 const path = require('node:path');
-const { DIST_ROOT, writeJson, writeText, mimeType, isBusinessError } = require('./service.cjs');
+const { promisify } = require('node:util');
+const gzip = promisify(require('node:zlib').gzip);
+const { DIST_ROOT, writeJson, writeText, mimeType, BusinessError, isBusinessError } = require('./service.cjs');
 const { parseCookieHeader, SESSION_TTL_MS } = require('./auth.cjs');
 const {
   getRequestNetworkContext,
@@ -64,7 +66,7 @@ async function handleRequest(service, vite, port, request, response) {
     return;
   }
 
-  await serveStatic(parsed.pathname, response);
+  await serveStatic(parsed.pathname, request, response);
 }
 
 async function handleApi(service, parsed, port, request, response, access) {
@@ -80,6 +82,12 @@ async function handleApi(service, parsed, port, request, response, access) {
     accessAuthenticated: access.authenticated,
     accessRequired: access.required
   };
+  if (request.method === 'HEAD' && pathname === '/api/state') {
+    response.writeHead(200, { 'Cache-Control': 'no-store' });
+    response.end();
+    return;
+  }
+
   if (request.method === 'GET' && pathname === '/api/state') {
     writeJson(response, 200, service.getState(stateOptions));
     return;
@@ -90,7 +98,7 @@ async function handleApi(service, parsed, port, request, response, access) {
     return;
   }
 
-  if (request.method === 'GET' && pathname === '/api/media') {
+  if (['GET', 'HEAD'].includes(request.method) && pathname === '/api/media') {
     await service.serveMedia(parsed.searchParams.get('path'), request, response);
     return;
   }
@@ -161,12 +169,20 @@ async function handleApi(service, parsed, port, request, response, access) {
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no'
     });
-    service.addClient(response, stateOptions);
+    const token = access.token;
+    service.addClient(response, {
+      ...stateOptions,
+      isAuthorized: access.required ? () => service.authenticateAccess(token) : undefined
+    });
     return;
   }
 
   if (request.method !== 'POST') {
     writeJson(response, 405, { error: 'Method not allowed' });
+    return;
+  }
+  if (service.draining) {
+    writeApiError(response, 503, 'SERVICE_DRAINING', '服务正在退出，暂时不能提交新操作。');
     return;
   }
 
@@ -182,6 +198,12 @@ async function handleApi(service, parsed, port, request, response, access) {
     writeRequestError(response, error);
     return;
   }
+  // In particular, the string "false" must never authorize deletion.
+  const booleanField = (key, fallback) => {
+    if (body[key] === undefined && fallback !== undefined) return fallback;
+    if (typeof body[key] !== 'boolean') throw new BusinessError('INVALID_REQUEST', `参数 ${key} 必须是布尔值。`);
+    return body[key];
+  };
   const routes = {
     '/api/auth/qr/start': () => service.startQrLogin(),
     '/api/auth/qr/cancel': () => service.cancelQrLogin(),
@@ -189,22 +211,22 @@ async function handleApi(service, parsed, port, request, response, access) {
     '/api/settings/save': () => service.saveSettings(body.settings || body, { preserveCookie: stateOptions.redactCookie }),
     '/api/system/disk-space': () => service.getDiskSpace(body.path),
     '/api/rooms/add': () => service.addRoom(body.roomId),
-    '/api/rooms/remove': () => service.removeRoom(body.roomId, { force: Boolean(body.force) }),
-    '/api/rooms/refresh': () => service.refreshRoom(body.roomId, { silent: Boolean(body.silent) }),
-    '/api/rooms/monitor': () => service.setMonitoring(body.roomId, body.enabled),
-    '/api/rooms/auto-record': () => service.setAutoRecord(body.roomId, body.enabled),
+    '/api/rooms/remove': () => service.removeRoom(body.roomId, { force: booleanField('force', false) }),
+    '/api/rooms/refresh': () => service.refreshRoom(body.roomId, { silent: booleanField('silent', false) }),
+    '/api/rooms/monitor': () => service.setMonitoring(body.roomId, booleanField('enabled')),
+    '/api/rooms/auto-record': () => service.setAutoRecord(body.roomId, booleanField('enabled')),
     '/api/rooms/record/start': () => service.startRecording(body.roomId, false),
     '/api/rooms/record/stop': () => service.stopRecording(body.roomId),
     '/api/rooms/merge/cancel': () => service.cancelMerge(body.roomId, body.jobId),
     '/api/rooms/merge/retry': () => service.retryMerge(body.roomId, body.mergeGroup),
     '/api/recordings/merge': () => service.mergeSelectedRecordings(body),
     '/api/recordings/merge/plan': () => service.planSelectedRecordingMerge(body),
-    '/api/rooms/preview/start': () => service.startPreview(body.roomId),
+    '/api/rooms/preview/start': () => service.startPreview(body.roomId, { preferAvc: booleanField('preferAvc', false) }),
     '/api/rooms/burn': () => service.startBurnDanmaku(body.roomId, body.options || {}),
-    '/api/rooms/burn/cancel': () => service.cancelBurnDanmaku(body.roomId),
+    '/api/rooms/burn/cancel': () => service.cancelBurnDanmaku(body.roomId, body.jobId),
     '/api/rooms/subtitles': () => service.prepareDanmakuForRoom(body.roomId, body.options || {}),
     '/api/export/preview/start': () => service.startExportPreview(body),
-    '/api/export/preview/cancel': () => service.cancelExportPreview(),
+    '/api/export/preview/cancel': () => service.cancelExportPreview({ jobId: body.jobId }),
     '/api/export/subtitles': () => service.prepareSubtitleExport(body),
     '/api/export/scene-tracks': () => service.prepareSceneTracks(body),
     '/api/export/clip': () => service.exportClip(body),
@@ -212,17 +234,17 @@ async function handleApi(service, parsed, port, request, response, access) {
     '/api/export/cancel': () => service.cancelExportClip(body.jobId),
     '/api/recordings/scan': () => service.refreshRecordingLibrary(),
     '/api/recordings/cleanup-merged': () =>
-      service.cleanupMergedSegmentResiduals({ confirm: Boolean(body.confirm), scanId: body.scanId }),
+      service.cleanupMergedSegmentResiduals({ confirm: booleanField('confirm', false), scanId: body.scanId }),
     '/api/logs/clear': () => service.clearLogs(),
     '/api/shell/open-output': () => service.openOutputDir(),
-    '/api/shell/open-path-dir': () => service.openPathDir(body.path, { asDirectory: Boolean(body.asDirectory) }),
+    '/api/shell/open-path-dir': () => service.openPathDir(body.path, { asDirectory: booleanField('asDirectory', false) }),
     '/api/shell/select-path': () => service.selectPath(body),
     '/api/shell/open-config': () => service.openConfigDir(),
     '/api/update/check': () => service.checkUpdate(),
     '/api/update/download': () => service.downloadUpdateOnly(),
     '/api/update/apply': () => service.applyUpdate(),
     '/api/update/queue': () => service.queueUpdateAfterJobs(),
-    '/api/system/startup': () => service.setStartup(body.enabled),
+    '/api/system/startup': () => service.setStartup(booleanField('enabled')),
     '/api/system/hardware-self-test': () => service.runHardwareAccelerationSelfTest(),
     '/api/system/test-notification': () => service.testNotification(),
     '/api/system/test-webhook': () => service.testWebhook(),
@@ -275,6 +297,11 @@ async function handleAccessLogin(service, request, response) {
   } else {
     body = Object.fromEntries(new URLSearchParams(raw));
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      typeof body.username !== 'string' || typeof body.password !== 'string') {
+    writeApiError(response, 400, 'INVALID_REQUEST', '请提供用户名和密码。');
+    return;
+  }
   try {
     const network = getRequestNetworkContext(request, service.settings?.trustedProxies);
     const session = await service.loginAccess(body.username, body.password, network.clientAddress || 'unknown');
@@ -295,7 +322,7 @@ async function handleAccessLogin(service, request, response) {
 function getAccessContext(service, request) {
   // Authentication is decided per request, never from the bind address. A
   // loopback-bound service can still be exposed by a reverse proxy.
-  const required = !isLocalConsoleRequest(request, service.settings?.trustedProxies);
+  const required = !isLocalConsoleRequest(request);
   const token = parseCookieHeader(request.headers.cookie)[ACCESS_COOKIE] || '';
   return {
     required,
@@ -391,13 +418,14 @@ async function readJsonBody(request) {
   if (!raw) {
     return {};
   }
+  let body;
   try {
-    return JSON.parse(raw);
+    body = JSON.parse(raw);
   } catch {
-    const error = new Error('请求体不是有效 JSON。');
-    error.statusCode = 400;
-    throw error;
+    throw new Error('请求体不是有效 JSON。');
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('请求体必须是 JSON 对象。');
+  return body;
 }
 
 function isTrustedApiRequest(request, port) {
@@ -486,6 +514,9 @@ function redactRemoteState(result, options = {}) {
     next.settings = { ...result.settings, cookie: '' };
     next.bilibiliCookieVisible = false;
   }
+  if (result.access && typeof options.accessRequired === 'boolean') {
+    next.access = { ...result.access, required: options.accessRequired, authenticated: Boolean(options.accessAuthenticated) };
+  }
   if (options.localConsole === false && result.uiCapabilities) {
     next.uiCapabilities = {
       ...result.uiCapabilities,
@@ -498,31 +529,22 @@ function redactRemoteState(result, options = {}) {
 
 async function serveVite(vite, pathname, request, response) {
   await new Promise((resolve, reject) => {
-    let settled = false;
-    vite.middlewares(request, response, (error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (error) {
-        reject(error);
-      } else {
-        resolve();
-      }
-    });
-    response.on('finish', () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    });
+    const done = (error) => {
+      response.off('finish', done);
+      response.off('close', done);
+      if (error) reject(error);
+      else resolve();
+    };
+    response.once('finish', done);
+    response.once('close', done);
+    vite.middlewares(request, response, done);
   });
 
-  if (response.writableEnded) {
+  if (response.writableEnded || response.destroyed) {
     return;
   }
 
-  const indexPath = path.join(APP_ROOT, 'index.html');
+  const indexPath = path.join(vite.config?.root || path.dirname(DIST_ROOT), 'index.html');
   const rawHtml = await fsp.readFile(indexPath, 'utf8');
   const html = await vite.transformIndexHtml(pathname, rawHtml);
   response.writeHead(200, {
@@ -532,9 +554,39 @@ async function serveVite(vite, pathname, request, response) {
   response.end(html);
 }
 
-async function serveStatic(pathname, response) {
-  const root = DIST_ROOT;
-  const decodedPath = decodeURIComponent(pathname);
+const compressedAssets = new Map();
+
+function acceptsGzip(header) {
+  return String(header || '').split(',').some(value => {
+    const [encoding, quality] = value.trim().split(/\s*;\s*q\s*=\s*/i);
+    return encoding.toLowerCase() === 'gzip' && (quality === undefined || Number(quality) > 0);
+  });
+}
+
+async function compressedAsset(filePath, stat) {
+  const cached = compressedAssets.get(filePath);
+  if (cached?.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.bytes;
+  // Only Vite's content-hashed scripts and styles enter this bounded cache.
+  // Share cold loads between tabs without compressing on the event loop.
+  const bytes = fsp.readFile(filePath).then(data => gzip(data));
+  if (compressedAssets.size >= 32) compressedAssets.delete(compressedAssets.keys().next().value);
+  compressedAssets.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, bytes });
+  try {
+    return await bytes;
+  } catch (error) {
+    if (compressedAssets.get(filePath)?.bytes === bytes) compressedAssets.delete(filePath);
+    throw error;
+  }
+}
+
+async function serveStatic(pathname, request, response, root = DIST_ROOT) {
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    writeJson(response, 400, { error: '页面路径编码无效。' });
+    return;
+  }
   const safePath = decodedPath === '/' ? '/index.html' : decodedPath;
   let filePath = path.resolve(root, `.${safePath}`);
 
@@ -543,30 +595,45 @@ async function serveStatic(pathname, response) {
     return;
   }
 
+  let stat;
   try {
-    const stat = await fsp.stat(filePath);
+    stat = await fsp.stat(filePath);
     if (stat.isDirectory()) {
       filePath = path.join(filePath, 'index.html');
+      stat = null;
     }
   } catch {
+    if (path.extname(safePath)) {
+      writeJson(response, 404, { error: '静态文件不存在。' });
+      return;
+    }
     filePath = path.join(root, 'index.html');
   }
 
   try {
-    const data = await fsp.readFile(filePath);
+    stat ??= await fsp.stat(filePath);
+    const head = request.method === 'HEAD';
+    const hashed = /-[a-zA-Z0-9_-]{8,}\.[^.]+$/.test(path.basename(filePath));
+    const compressible = hashed && /\.(js|css)$/i.test(filePath) && stat.size >= 1024 && stat.size <= 2 * 1024 * 1024;
+    const compressed = compressible && acceptsGzip(request.headers?.['accept-encoding']);
+    const data = compressed ? await compressedAsset(filePath, stat) : head ? null : await fsp.readFile(filePath);
     response.writeHead(200, {
       'Content-Type': mimeType(filePath),
-      'Cache-Control': filePath.endsWith('index.html') ? 'no-cache' : 'public, max-age=31536000, immutable'
+      'Content-Length': data?.length ?? stat.size,
+      ...(compressible ? { Vary: 'Accept-Encoding' } : {}),
+      ...(compressed ? { 'Content-Encoding': 'gzip' } : {}),
+      'Cache-Control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache'
     });
-    response.end(data);
-  } catch (error) {
-    writeJson(response, 404, { error: `dist 未构建或文件不存在：${error.message}` });
+    response.end(head ? undefined : data);
+  } catch {
+    writeJson(response, 404, { error: 'WebUI 尚未构建或静态文件不可读。' });
   }
 }
 
 module.exports = {
   createViteMiddleware,
   handleRequest,
+  serveStatic,
   isLocalRequest,
   isLocalConsoleRequest,
   getAccessContext,

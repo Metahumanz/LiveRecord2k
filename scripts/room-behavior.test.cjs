@@ -15,6 +15,19 @@ function createRoomService() {
   return service;
 }
 
+test('a Vite history fallback resolves index.html from the configured development root', async () => {
+  const service = createRoomService();
+  const request = { method: 'GET', url: '/settings', headers: { host: '127.0.0.1:3263' }, socket: { remoteAddress: '127.0.0.1' } };
+  const vite = { config: { root: path.join(__dirname, '..') },
+    middlewares: (_req, _res, next) => next(),
+    transformIndexHtml: (url, html) => url + html };
+  let body = '';
+  const response = new Writable({ write(chunk, _encoding, done) { body += chunk; done(); } });
+  response.writeHead = status => assert.equal(status, 200);
+  await handleRequest(service, vite, 3263, request, response);
+  assert.match(body, /^\/settings[\s\S]*<html/i);
+});
+
 async function invokeApi({ pathname, body, service }) {
   const request = Readable.from([Buffer.from(JSON.stringify(body || {}), 'utf8')]);
   request.method = 'POST';
@@ -37,6 +50,28 @@ async function invokeApi({ pathname, body, service }) {
   await finished;
   return { statusCode, body: JSON.parse(responseBody) };
 }
+
+test('string flags cannot confirm file deletion, force room removal or change recording and startup switches', async () => {
+  const service = createRoomService();
+  let actions = 0;
+  for (const [pathname, field, method] of [
+    ['/api/recordings/cleanup-merged', 'confirm', 'cleanupMergedSegmentResiduals'],
+    ['/api/rooms/remove', 'force', 'removeRoom'],
+    ['/api/rooms/monitor', 'enabled', 'setMonitoring'],
+    ['/api/rooms/auto-record', 'enabled', 'setAutoRecord'],
+    ['/api/system/startup', 'enabled', 'setStartup']
+  ]) {
+    service[method] = async () => { actions++; };
+    for (const value of ['false', 'true', null, 1, ...(field === 'enabled' ? [undefined] : [])]) {
+      const response = await invokeApi({ pathname, body: { roomId: '1', [field]: value }, service });
+      assert.equal(response.statusCode, 400);
+      assert.equal(response.body.code, 'INVALID_REQUEST');
+    }
+  }
+  assert.equal(actions, 0);
+  assert.equal((await invokeApi({ pathname: '/api/rooms/remove', body: { roomId: '1', force: false }, service })).statusCode, 200);
+  assert.equal(actions, 1);
+});
 
 test('adding a room fetches its info once but does not begin monitoring or recording', async () => {
   const service = createRoomService();
