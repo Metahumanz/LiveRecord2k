@@ -24,7 +24,7 @@
   flex-direction: column;
   gap: 18px;
   padding: 28px;
-  overflow: hidden;
+  overflow: auto;
   border-right: 1px solid rgba(255, 255, 255, 0.08);
   background: #11181d;
   transition:
@@ -41,10 +41,29 @@
   overflow: hidden;
 }
 
+.workspace-panel.disconnected {
+  grid-template-rows: auto auto 1fr;
+}
+
+.connection-notice {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 14px;
+  border-radius: 8px;
+  color: #f6d799;
+  background: rgba(199, 148, 40, 0.14);
+  font-size: 14px;
+}
+
+.connection-notice svg {
+  flex-shrink: 0;
+}
+
 .brand {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   min-height: 66px;
 }
 
@@ -56,8 +75,8 @@
 }
 
 .brand-logo {
-  width: 56px;
-  height: 56px;
+  width: 46px;
+  height: 46px;
   border-radius: 8px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
 }
@@ -71,7 +90,7 @@
 }
 
 .brand h1 {
-  font-size: 24px;
+  font-size: 21px;
   line-height: 1.18;
   white-space: nowrap;
 }
@@ -371,6 +390,7 @@ button:disabled {
 .nav-collapsed .brand {
   width: 100%;
   justify-content: center;
+  gap: 0;
 }
 
 .nav-collapsed .brand-logo {
@@ -385,13 +405,35 @@ button:disabled {
 }
 
 .nav-collapsed .nav-toggle {
-  position: absolute;
-  right: 12px;
-  top: 18px;
+  position: static;
+  margin: 0;
   width: 34px;
   height: 34px;
   min-height: 34px;
   flex-basis: 34px;
+}
+
+@media (min-width: 1041px) {
+  .nav-collapsed .brand-logo {
+    display: none;
+  }
+}
+
+@media (min-width: 1041px) and (max-width: 1280px) {
+  .brand {
+    gap: 6px;
+  }
+  .brand-logo {
+    width: 36px;
+    height: 36px;
+  }
+  .brand h1 {
+    font-size: 17px;
+  }
+  .brand .nav-toggle {
+    width: 34px;
+    flex-basis: 34px;
+  }
 }
 
 .nav-collapsed .page-nav,

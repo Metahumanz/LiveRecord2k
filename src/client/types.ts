@@ -570,6 +570,7 @@ export type CleanupScanResult = {
 
 export type ExportClipRequest = {
   mode: 'clean' | 'burn';
+  preciseCut?: boolean;
   cleanPath: string;
   danmakuPath?: string;
   cssPath?: string;
@@ -597,6 +598,8 @@ export type LogEntry = {
 };
 
 export type AppState = {
+  serverInstanceId?: string;
+  stateRevision?: number;
   settings: AppSettings;
   rooms: RoomState[];
   recordings: RecordingState[];
@@ -667,9 +670,9 @@ export type RecorderApi = {
   retryMerge: (roomId: string) => Promise<AppState>;
   mergeRecordings: (cleanPaths: string[], deleteSources?: boolean, resolutionMode?: 'single' | 'groups') => Promise<AppState>;
   planRecordingMerge: (cleanPaths: string[]) => Promise<ResolutionMergePlan>;
-  startPreview: (roomId: string) => Promise<PreviewStartResult>;
+  startPreview: (roomId: string, options?: { preferAvc?: boolean }) => Promise<PreviewStartResult>;
   startExportPreview: (request: { cleanPath: string }) => Promise<ExportPreviewResult>;
-  cancelExportPreview: () => Promise<AppState>;
+  cancelExportPreview: (jobId?: string) => Promise<AppState>;
   burnDanmaku: (
     roomId: string,
     options?: {
@@ -681,7 +684,7 @@ export type RecorderApi = {
       prepareOnly?: boolean;
     }
   ) => Promise<AppState>;
-  cancelBurnDanmaku: (roomId: string) => Promise<AppState>;
+  cancelBurnDanmaku: (roomId: string, jobId?: string) => Promise<AppState>;
   prepareDanmaku: (
     roomId: string,
     options?: {
@@ -722,12 +725,13 @@ export type RecorderApi = {
   testNotification: () => Promise<AppState>;
   testWebhook: () => Promise<AppState>;
   shutdown: () => Promise<void>;
-  onStateChanged: (callback: (state: AppState) => void) => () => void;
+  onStateChanged: (callback: (state: AppState) => void, onDisconnect?: () => void) => () => void;
 };
 
 export type Page = 'overview' | 'rooms' | 'export' | 'settings' | 'maintenance' | 'logs';
 
 export type ExportDraft = {
+  preciseCut?: boolean;
   cleanPath: string;
   danmakuPath: string;
   cssPath: string;

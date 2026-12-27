@@ -1,6 +1,7 @@
 import type { AppSettings, AppState, LogEntry, RecorderApi, RoomState, SceneGraph, SceneTracksResult } from './types';
 
 const listeners = new Set<(state: AppState) => void>();
+const disconnectListeners = new Set<() => void>();
 let eventSource: EventSource | null = null;
 let latestState: AppState | null = null;
 let eventSourceRetryCount = 0;
@@ -23,7 +24,7 @@ export const recorder: RecorderApi = {
     const state = await api<AppState>('/api/state', undefined, { updateStateCache: false });
     // A full SSE state can arrive before the initial GET. Keep its newer
     // cache as the base for subsequent room/log/media incremental events.
-    if (latestState && latestState !== previous) return latestState;
+    if (latestState && (latestState !== previous || isStaleSnapshot(state, previous?.serverInstanceId))) return latestState;
     latestState = state;
     return state;
   },
@@ -56,11 +57,11 @@ export const recorder: RecorderApi = {
   retryMerge: (roomId) => api<AppState>('/api/rooms/merge/retry', { roomId }),
   mergeRecordings: (cleanPaths, deleteSources = false, resolutionMode = 'groups') => api<AppState>('/api/recordings/merge', { cleanPaths, deleteSources, resolutionMode }),
   planRecordingMerge: cleanPaths => api('/api/recordings/merge/plan', { cleanPaths }, { timeoutMs: 0 }),
-  startPreview: (roomId) => api('/api/rooms/preview/start', { roomId }, { timeoutMs: 120000 }),
+  startPreview: (roomId, options) => api('/api/rooms/preview/start', { roomId, ...options }, { timeoutMs: 120000 }),
   startExportPreview: (request) => api('/api/export/preview/start', request, { timeoutMs: 0 }),
-  cancelExportPreview: () => api<AppState>('/api/export/preview/cancel', {}),
+  cancelExportPreview: (jobId) => api<AppState>('/api/export/preview/cancel', { jobId }),
   burnDanmaku: (roomId, options) => api<AppState>('/api/rooms/burn', { roomId, options }, { timeoutMs: 180000 }),
-  cancelBurnDanmaku: (roomId) => api<AppState>('/api/rooms/burn/cancel', { roomId }),
+  cancelBurnDanmaku: (roomId, jobId) => api<AppState>('/api/rooms/burn/cancel', { roomId, jobId }),
   prepareDanmaku: (roomId, options) => api<AppState>('/api/rooms/subtitles', { roomId, options }, { timeoutMs: 180000 }),
   prepareSubtitleAssets: (request) => api('/api/export/subtitles', request, { timeoutMs: 180000 }),
   prepareSceneTracks: (request) => api<SceneTracksResult>('/api/export/scene-tracks', request, { timeoutMs: 180000 }),
@@ -96,11 +97,13 @@ export const recorder: RecorderApi = {
   testNotification: () => api<AppState>('/api/system/test-notification', {}),
   testWebhook: () => api<AppState>('/api/system/test-webhook', {}, { timeoutMs: 45000 }),
   shutdown: () => api('/api/system/shutdown', {}),
-  onStateChanged(callback) {
+  onStateChanged(callback, onDisconnect) {
     listeners.add(callback);
+    if (onDisconnect) disconnectListeners.add(onDisconnect);
     ensureEventSource();
     return () => {
       listeners.delete(callback);
+      if (onDisconnect) disconnectListeners.delete(onDisconnect);
       if (listeners.size === 0 && eventSource) {
         eventSource.close();
         eventSource = null;
@@ -110,12 +113,14 @@ export const recorder: RecorderApi = {
 };
 
 async function api<T = unknown>(url: string, body?: unknown, options: { timeoutMs?: number; updateStateCache?: boolean } = {}): Promise<T> {
+  const requestedInstance = latestState?.serverInstanceId;
   const timeoutMs = options.timeoutMs === undefined ? 30000 : Math.max(0, options.timeoutMs);
   const controller = timeoutMs ? new AbortController() : null;
   const timer = timeoutMs
     ? window.setTimeout(() => controller?.abort(), timeoutMs)
     : 0;
   let response: Response;
+  let payload;
   try {
     response = await fetch(url, {
       method: body === undefined ? 'GET' : 'POST',
@@ -123,8 +128,18 @@ async function api<T = unknown>(url: string, body?: unknown, options: { timeoutM
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller?.signal
     });
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (controller?.signal.aborted) throw error;
+      if (response.ok) {
+        throw new RecorderApiError('服务返回的数据不完整，请刷新后重试。', {
+          status: response.status, code: 'INVALID_RESPONSE'
+        });
+      }
+    }
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
+    if (controller?.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
       throw new Error('请求超时，请稍后重试。');
     }
     throw error;
@@ -133,20 +148,45 @@ async function api<T = unknown>(url: string, body?: unknown, options: { timeoutM
       window.clearTimeout(timer);
     }
   }
-  const payload = await response.json().catch(() => null);
   if (!response.ok) {
+    if (response.status === 401 && payload?.code === 'ACCESS_AUTH_REQUIRED') window.location.reload();
     throw new RecorderApiError(payload?.message || payload?.error || `请求失败：HTTP ${response.status}`, {
       code: typeof payload?.code === 'string' ? payload.code : undefined,
       status: response.status
     });
   }
+  if (payload == null || (url === '/api/state' && !isAppState(payload))) {
+    throw new RecorderApiError('服务返回的状态无效，请刷新后重试。', { status: response.status, code: 'INVALID_RESPONSE' });
+  }
   if (isAppState(payload) && options.updateStateCache !== false) {
-    latestState = payload;
+    // An action can finish sending a large response after a more recent SSE
+    // delta has already been applied. Keep the action's one-off notice only.
+    if (latestState && isStaleSnapshot(payload, requestedInstance)) {
+      return { ...latestState, operationNotice: payload.operationNotice } as T;
+    }
+    latestState = { ...payload, operationNotice: undefined };
   }
   return payload as T;
 }
 
-function publishState(state: AppState) {
+function isOlderRevision(revision: number | undefined) {
+  return revision !== undefined && latestState?.stateRevision !== undefined && revision < latestState.stateRevision;
+}
+
+function isStaleSnapshot(snapshot: AppState, requestedInstance?: string) {
+  const current = latestState?.serverInstanceId;
+  // A new server restarts its revision counter. Accept that new instance,
+  // but never let a pending response switch the client back to the old one.
+  if (current && snapshot.serverInstanceId && current !== snapshot.serverInstanceId) {
+    return current !== requestedInstance;
+  }
+  return isOlderRevision(snapshot.stateRevision);
+}
+
+function publishState(state: AppState, event?: MessageEvent<string>) {
+  const revision = event?.lastEventId ? Number(event.lastEventId) : undefined;
+  if (isOlderRevision(revision)) return;
+  if (revision !== undefined && Number.isSafeInteger(revision)) state.stateRevision = revision;
   eventSourceRetryCount = 0;
   latestState = state;
   for (const listener of listeners) listener(state);
@@ -170,19 +210,19 @@ function mergeRoomEvent(event: MessageEvent<string>) {
     : existingIndex >= 0
       ? latestState.rooms.map((room, index) => (index === existingIndex ? payload : room))
       : [...latestState.rooms, payload];
-  publishState({ ...latestState, rooms });
+  publishState({ ...latestState, rooms }, event);
 }
 
 function mergeRecordingEvent(event: MessageEvent<string>) {
   const payload = parseSsePayload<{ recordings?: AppState['recordings'] }>(event);
   if (!latestState || !Array.isArray(payload?.recordings)) return;
-  publishState({ ...latestState, recordings: payload.recordings });
+  publishState({ ...latestState, recordings: payload.recordings }, event);
 }
 
 function mergeMediaJobEvent(event: MessageEvent<string>) {
   const payload = parseSsePayload<Partial<AppState>>(event);
   if (!latestState || !payload) return;
-  publishState({ ...latestState, ...payload });
+  publishState({ ...latestState, ...payload }, event);
 }
 
 function mergeLogEvent(event: MessageEvent<string>) {
@@ -199,30 +239,32 @@ function mergeLogEvent(event: MessageEvent<string>) {
   } else {
     return;
   }
-  publishState({ ...latestState, logs });
+  publishState({ ...latestState, logs }, event);
 }
 
 function mergeSettingsEvent(event: MessageEvent<string>) {
   const payload = parseSsePayload<Partial<AppState>>(event);
   if (!latestState || !payload?.settings) return;
-  publishState({ ...latestState, ...payload });
+  publishState({ ...latestState, ...payload }, event);
 }
 
 function mergeDiskSpaceEvent(event: MessageEvent<string>) {
   const payload = parseSsePayload<Pick<AppState, 'outputDiskSpace'>>(event);
   if (!latestState || !payload || !('outputDiskSpace' in payload)) return;
-  publishState({ ...latestState, outputDiskSpace: payload.outputDiskSpace });
+  publishState({ ...latestState, outputDiskSpace: payload.outputDiskSpace }, event);
 }
 
 function mergeSystemEvent(event: MessageEvent<string>) {
   const payload = parseSsePayload<Partial<AppState>>(event);
   if (!latestState || !payload) return;
-  publishState({ ...latestState, ...payload });
+  publishState({ ...latestState, ...payload }, event);
 }
 
 function mergeFullStateEvent(event: MessageEvent<string>) {
   const state = parseSsePayload<AppState>(event);
   if (state && isAppState(state)) {
+    if (state.serverInstanceId && state.serverInstanceId === latestState?.serverInstanceId &&
+        isOlderRevision(state.stateRevision)) return;
     publishState(state);
   }
 }
@@ -233,17 +275,20 @@ function ensureEventSource() {
   }
   const source = new EventSource('/api/events');
   eventSource = source;
+  const active = (receive: (event: MessageEvent<string>) => void) => (event: MessageEvent<string>) => {
+    if (source === eventSource) receive(event);
+  };
   // Keep the default handler for older servers that still emit unnamed state
   // messages during a rolling desktop/server upgrade.
-  source.onmessage = mergeFullStateEvent;
-  source.addEventListener('state', mergeFullStateEvent);
-  source.addEventListener('room', mergeRoomEvent);
-  source.addEventListener('recording', mergeRecordingEvent);
-  source.addEventListener('mediaJob', mergeMediaJobEvent);
-  source.addEventListener('log', mergeLogEvent);
-  source.addEventListener('settings', mergeSettingsEvent);
-  source.addEventListener('diskSpace', mergeDiskSpaceEvent);
-  source.addEventListener('system', mergeSystemEvent);
+  source.onmessage = active(mergeFullStateEvent);
+  source.addEventListener('state', active(mergeFullStateEvent));
+  source.addEventListener('room', active(mergeRoomEvent));
+  source.addEventListener('recording', active(mergeRecordingEvent));
+  source.addEventListener('mediaJob', active(mergeMediaJobEvent));
+  source.addEventListener('log', active(mergeLogEvent));
+  source.addEventListener('settings', active(mergeSettingsEvent));
+  source.addEventListener('diskSpace', active(mergeDiskSpaceEvent));
+  source.addEventListener('system', active(mergeSystemEvent));
   source.addEventListener('auth-invalidated', () => {
     if (eventSource !== source) return;
     source.close();
@@ -255,13 +300,25 @@ function ensureEventSource() {
   });
   source.onerror = () => {
     if (eventSource !== source) return;
+    const refused = source.readyState === EventSource.CLOSED;
     source.close();
     eventSource = null;
     eventSourceRetryCount += 1;
-    window.setTimeout(() => {
-      if (listeners.size > 0) {
-        ensureEventSource();
+    for (const listener of disconnectListeners) listener();
+    window.setTimeout(async () => {
+      if (!listeners.size || eventSource) return;
+      // EventSource does not expose the HTTP status. On an expired session
+      // the server can reject the stream before any SSE event is delivered.
+      if (refused || eventSourceRetryCount > 1) {
+        try {
+          const response = await fetch('/api/state', { method: 'HEAD', cache: 'no-store', signal: AbortSignal.timeout(5000) });
+          if (response.status === 401 && listeners.size > 0 && !eventSource) {
+            window.location.reload();
+            return;
+          }
+        } catch { /* Retry a temporarily unavailable service. */ }
       }
+      if (listeners.size > 0) ensureEventSource();
     }, Math.min(15000, 1000 * 2 ** Math.min(eventSourceRetryCount - 1, 4)));
   };
 }
