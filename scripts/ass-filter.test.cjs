@@ -15,7 +15,7 @@ test('ASS filter always uses an explicit filename option and escapes cross-platf
   );
   assert.equal(
     createAssFilter("C:\\Recordings\\O'Brien.ass"),
-    "ass=filename='C\\:/Recordings/O\\'Brien.ass'"
+    "ass=filename='C\\:/Recordings/O\\'\\''Brien.ass'"
   );
   assert.equal(createAssFilter('/tmp/br2k/subtitle.ass'), "ass=filename='/tmp/br2k/subtitle.ass'");
   assert.match(createBurnVideoFilter('/tmp/br2k/subtitle.ass', 30), /ass=filename='\/tmp\/br2k\/subtitle\.ass'/);

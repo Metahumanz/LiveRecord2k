@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   createAssFilter,
+  escapeFilterPath,
   createBurnEncodedVideoMuxArgs,
   createBurnRawVideoArgs,
   createBurnRawSceneFromPipeArgs,
@@ -179,10 +180,6 @@ function avatarExtension(contentType) {
 
 async function fileSize(filePath) {
   return fsp.stat(filePath).then((stat) => (stat.isFile() ? stat.size : 0)).catch(() => 0);
-}
-
-function escapeFilterPath(value) {
-  return String(value || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/:/g, '\\:').replace(/,/g, '\\,');
 }
 
 function createSceneFilterProbeCommands(sourcePath, avatarPath, fontPath) {

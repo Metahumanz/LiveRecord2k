@@ -8,6 +8,7 @@ const { buildSceneGraph } = require('./scene-graph.cjs');
 const { runCapturedProcess } = require('../shared/helpers.cjs');
 const { runBounded } = require('../shared/bounded-work.cjs');
 const { readGraphLines } = require('./scene-graph-io.cjs');
+const { compileSceneTrackFiles } = require('./scene-worker.cjs');
 const caches = new Map();
 let directoryPromise;
 function sceneWorkerHeapMb(eventCount, memory = {}) {
@@ -21,6 +22,29 @@ function sceneWorkerHeapMb(eventCount, memory = {}) {
   const budget = Math.max(256, Math.floor(Math.min(8192, total / mib / 4, available / mib / 2) / 256) * 256);
   return Math.min(demand, budget);
 }
+async function runSceneProcess(requestPath, runtime, eventCount) {
+  const args = runtime.singleExecutable ? ['--scene-worker', requestPath]
+    : [`--max-old-space-size=${sceneWorkerHeapMb(eventCount)}`, runtime.entry, '--scene-worker', requestPath];
+  const result = await runCapturedProcess(process.execPath, args, { timeoutMs: 180_000, onChild: runtime.onChild });
+  if (result.status !== 0 || result.timedOut) throw new Error('Scene 后台布局失败：' +
+    (result.stderr || result.error?.message || '任务超时或被取消').slice(-2000));
+  return result;
+}
+
+async function buildSceneTracksJob(request, runtime) {
+  if (request.events.length < 256) return compileSceneTrackFiles(request);
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'br2k-scene-tracks-'));
+  const requestPath = path.join(directory, 'request.json');
+  const graphResult = request.includeGraph ? path.join(directory, 'selected.jsonl') : '';
+  try {
+    await fs.writeFile(requestPath, JSON.stringify({ ...request, task: 'compile-tracks', graphResult }), { mode: 0o600 });
+    const processResult = await runSceneProcess(requestPath, runtime, request.events.length);
+    const result = JSON.parse(processResult.stdout);
+    if (graphResult) result.graph = await readGraphLines(graphResult);
+    return result;
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
+}
+
 async function buildSceneGraphJob(events, options, runtime) {
   if (events.length < 256) return buildSceneGraph(events, options);
   const input = JSON.stringify({ events, options });
@@ -43,11 +67,7 @@ async function buildSceneGraphJob(events, options, runtime) {
   await fs.writeFile(requestPath, JSON.stringify({ events, options, cachePath, outputPath, resultFormat: 'jsonl',
     clipStart: runtime.clipStart, clipEnd: runtime.clipEnd }), { mode: 0o600 });
   try {
-    const heapMb = sceneWorkerHeapMb(events.length);
-    const args = runtime.singleExecutable ? ['--scene-worker', requestPath]
-      : [`--max-old-space-size=${heapMb}`, runtime.entry, '--scene-worker', requestPath];
-    const result = await runCapturedProcess(process.execPath, args, { timeoutMs: 180_000, onChild: runtime.onChild });
-    if (result.status !== 0 || result.timedOut) throw new Error('Scene 后台布局失败：' + (result.stderr || '任务超时或被取消').slice(-2000));
+    await runSceneProcess(requestPath, runtime, events.length);
     // Do not hold a second whole JSON string alongside the parsed long graph.
     const graph = await readGraphLines(outputPath);
     const stat = await fs.stat(cachePath);
@@ -67,4 +87,4 @@ async function buildSceneGraphJob(events, options, runtime) {
       fs.rm(outputPath + '.index.json', { force: true })]);
   }
 }
-module.exports = { buildSceneGraphJob, sceneWorkerHeapMb };
+module.exports = { buildSceneGraphJob, buildSceneTracksJob, sceneWorkerHeapMb };

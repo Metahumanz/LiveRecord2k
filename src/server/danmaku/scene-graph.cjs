@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const readline = require('node:readline');
 const crypto = require('node:crypto');
+const { atomicReplaceFile, temporaryMediaPath } = require('../recording/media-safety.cjs');
+const { writeGraph } = require('./scene-graph-io.cjs');
 const { graphemes, unicodeAsset, emojiAssetId, emojiWidthFactor } = require('./emoji.cjs');
 const {
   LayoutEngine,
@@ -751,13 +753,10 @@ async function writeSceneGraph(scenePath, graph) {
   const target = String(scenePath || '').trim();
   if (!target) throw new Error('Scene Graph 缺少输出路径。');
   assertSceneGraph(graph);
-  const temporary = target + '.' + process.pid + '.' + Date.now() + '.tmp';
+  const temporary = temporaryMediaPath(target);
   try {
-    await fsp.writeFile(temporary, JSON.stringify(graph) + '\n', { encoding: 'utf8', mode: 0o660 });
-    // Windows cannot atomically replace an existing destination with rename.
-    // The Scene Graph is a derived cache; raw JSONL and media remain untouched.
-    await fsp.rm(target, { force: true });
-    await fsp.rename(temporary, target);
+    await writeGraph(temporary, graph, false, 0o660);
+    await atomicReplaceFile(temporary, target);
   } finally {
     await fsp.rm(temporary, { force: true }).catch(() => {});
   }

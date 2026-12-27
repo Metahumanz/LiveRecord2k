@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const readline = require('node:readline');
+const { temporaryMediaPath } = require('../recording/media-safety.cjs');
 const {
   sourceTimestampFromCommand,
   sourceIdFromCommand
@@ -408,10 +409,17 @@ async function ensureDanmakuCss(cssPath) {
   try {
     await fsp.access(cssPath);
   } catch {
-    const temporary = `${cssPath}.${process.pid}.${Date.now()}.tmp`;
-    await fsp.writeFile(temporary, createDefaultDanmakuCss(), { encoding: 'utf8', mode: 0o660 });
+    const temporary = temporaryMediaPath(cssPath);
     try {
-      await fsp.link(temporary, cssPath);
+      await fsp.writeFile(temporary, createDefaultDanmakuCss(), { encoding: 'utf8', mode: 0o660, flag: 'wx' });
+      try {
+        await fsp.link(temporary, cssPath);
+      } catch (error) {
+        // Some SMB shares cannot create a hard link. Keep create-only
+        // semantics if another task or the user supplied a style meanwhile.
+        if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS'].includes(error.code)) throw error;
+        await fsp.copyFile(temporary, cssPath, fs.constants.COPYFILE_EXCL);
+      }
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
     } finally {

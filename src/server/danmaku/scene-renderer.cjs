@@ -2,6 +2,7 @@
 
 const fsp = require('node:fs/promises');
 const os = require('node:os');
+const { escapeFilterPath: quoteFilter } = require('../recording/ffmpeg.cjs');
 const { assertSceneGraph, evaluateSceneObject } = require('./scene-graph.cjs');
 
 const DESKTOP_CUDA_FILTER_THREADS = Math.min(4, os.availableParallelism());
@@ -18,10 +19,6 @@ function number(value, fallback) {
 
 function ff(value) {
   return Number(number(value).toFixed(4)).toString();
-}
-
-function quoteFilter(value) {
-  return String(value || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/:/g, '\\:').replace(/,/g, '\\,');
 }
 
 function quoteText(value) {
@@ -410,18 +407,23 @@ function textLayerFilter(object, label, duration, fps, staticTexture = false) {
   return texture + dynamicScaleFilter(object) + '[' + label + ']';
 }
 
-function directTextFilter(previous, output, object) {
+function directTextFilter(previous, output, object, roundCoordinates) {
   const props = object.props || {};
   const style = object.style || {};
   const shadow = style.shadow || {};
+  // The reference renderer positions a rasterised texture at whole pixels.
+  // drawtext can shape glyphs at fractional positions, shifting their edges
+  // enough to reject a valid export. Match overlay's truncation on both axes.
+  const position = (axis) => roundCoordinates
+    ? 'floor((' + motionExpression(object, axis) + ')+0.5)'
+    : 'trunc(' + motionExpression(object, axis) + ')';
   return '[' + previous + "]drawtext=" + textFontOptions(props) +
     ':text=' + quoteText(props.text || '') + ':expansion=none:fontsize=' + ff(props.fontSize || 20) +
     ':fontcolor=' + rgbaColor(style.fill || '#ffffff', 1) +
     ':borderw=' + ff(style.strokeWidth) + ':bordercolor=' + rgbaColor(style.stroke || '#000000', 1) +
     ':shadowx=' + ff(shadow.offsetX) + ':shadowy=' + ff(shadow.offsetY) +
     ':shadowcolor=' + rgbaColor(shadow.color || '#000000', number(shadow.opacity, 0)) +
-    // Match the texture overlay's integer placement before drawtext shapes the glyphs.
-    ":x='trunc(" + motionExpression(object, 'x') + ")':y='trunc(" + motionExpression(object, 'y') + ")" +
+    ":x='" + position('x') + "':y='" + position('y') +
     "':alpha='" + fadeExpression(object) + "':enable='" + objectEnable(object) + "'[" + output + ']';
 }
 
@@ -564,10 +566,17 @@ function createSceneFilterScriptBase(scene, options) {
   // converting every 1440p frame to RGBA and back merely to draw a few glyphs.
   const softwareFormat = source.directText === true && plan.objects.every(canDrawTextDirectly)
     ? ',format=yuv420p' : ',format=rgba';
-  const frameClock = source.repairMissingFrames === true && !cudaTarget
+  let frameClock = source.repairMissingFrames === true && !cudaTarget
     ? ',fps=fps=' + ff(fps) + ':round=near,tpad=stop_mode=clone:stop_duration=' + ff(outputDuration) +
       ',trim=duration=' + ff(outputDuration) + ',setpts=PTS-STARTPTS'
     : source.normalizeFrameClock === true && !cudaTarget ? ',fps=fps=' + ff(fps) + ':round=near' : '';
+  if (source.normalizeFrameClock && plan.target === 'software' && Number.isFinite(source.verificationTime)) {
+    // Preserve the exact seek and CFR grid of the render. Only reference
+    // snapshots need this narrow window, and trim deliberately preserves PTS
+    // so animation and glyph positions stay on the original chunk clock.
+    const frame = Math.round(source.verificationTime * fps);
+    frameClock += ',trim=start_frame=' + Math.max(0, frame - 1) + ':end_frame=' + (frame + 2);
+  }
   // NVMM draws from the requested source PTS, including a small video lead.
   // Resetting only the reference's first picture loses that lead (21 ms on
   // a real 4K merge) and moves scrolling glyphs by more than a whole glyph edge.
@@ -615,7 +624,7 @@ function createSceneFilterScriptBase(scene, options) {
         // preserve their established texture rasterisation as well.
         if (source.directText === true && !cudaTarget && canDrawTextDirectly(variant)) {
           const output = 'scene_direct_text_' + index;
-          filters.push(directTextFilter(previous, output, variant));
+          filters.push(directTextFilter(previous, output, variant, source.roundCoordinates));
           previous = output;
           index += 1;
           continue;
@@ -716,6 +725,7 @@ module.exports = {
   uploadCudaLayer,
   overlayCudaShape,
   motionExpression,
+  textVariants,
   fadeExpression,
   scaleExpression,
   createSceneRenderPlan,

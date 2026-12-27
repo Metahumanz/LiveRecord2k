@@ -393,7 +393,7 @@ def clamp(value, minimum, maximum):
     return max(minimum, min(maximum, value))
 
 
-def scene_state(entry, at, texture_width, texture_height):
+def scene_state(entry, at, texture_width, texture_height, ordered_animations=None):
     frame = entry.get('frame') or {}
     style = entry.get('style') or {}
     state = {
@@ -401,33 +401,30 @@ def scene_state(entry, at, texture_width, texture_height):
         'width': texture_width, 'height': texture_height,
         'alpha': number(style.get('opacity'), 1)
     }
-    for animation in sorted(entry.get('animations') or [], key=lambda item: number(item.get('start'))):
+    if ordered_animations is None:
+        ordered_animations = sorted(entry.get('animations') or [], key=lambda item: (number(item.get('start')), number(item.get('end'))))
+    for animation in ordered_animations:
         start, end = number(animation.get('start')), max(number(animation.get('start')) + 0.0001, number(animation.get('end')))
+        # A future fade-out must not replace the active fade-in with its
+        # starting alpha. All properties share Scene's hold-until-start rule.
+        if at < start:
+            break
         progress = clamp((at - start) / (end - start), 0, 1)
         kind = str(animation.get('type') or '')
         if kind == 'Move':
-            # A Scene object may carry a long list of future reflow moves.
-            # Treating a not-yet-started move as progress=0 incorrectly snaps
-            # the object to that future move's `from` position.  With a busy
-            # side stream that puts several cards on the same row.  Only the
-            # active move, or a completed earlier move, may affect this state.
-            if at < start:
-                continue
             for axis in ('x', 'y'):
                 begin = number((animation.get('from') or {}).get(axis), state[axis])
                 finish = number((animation.get('to') or {}).get(axis), begin)
                 state[axis] = begin + (finish - begin) * progress
         elif kind == 'Fade':
-            begin = number(animation.get('from'), state['alpha'])
+            begin = number(animation.get('from'), 1)
             finish = number(animation.get('to'), begin)
-            state['alpha'] = begin + (finish - begin) * progress
+            state['alpha'] *= begin + (finish - begin) * progress
         elif kind == 'Scale':
-            if at < start:
-                continue
-            for axis, key, base in [('x', 'width', texture_width), ('y', 'height', texture_height)]:
+            for axis, key in [('x', 'width'), ('y', 'height')]:
                 begin = number((animation.get('from') or {}).get(axis), 1)
                 finish = number((animation.get('to') or {}).get(axis), begin)
-                state[key] = base * (begin + (finish - begin) * progress)
+                state[key] *= begin + (finish - begin) * progress
     return state
 
 
@@ -488,13 +485,15 @@ def prepare_cuda_timeline(request, work_dir):
             raw_path, texture_width, texture_height = cached
         scene_start, scene_end = number(entry.get('start')), max(number(entry.get('start')) + 0.0001, number(entry.get('end')))
         points = {scene_start, scene_end}
-        for animation in entry.get('animations') or []:
+        animations = sorted(entry.get('animations') or [], key=lambda item: (number(item.get('start')), number(item.get('end'))))
+        for animation in animations:
             points.add(clamp(number(animation.get('start'), scene_start), scene_start, scene_end))
             points.add(clamp(number(animation.get('end'), scene_end), scene_start, scene_end))
         ordered = sorted(points)
+        final = scene_state(entry, ordered[0], texture_width, texture_height, animations)
         for left, right in zip(ordered, ordered[1:]):
-            initial = scene_state(entry, left, texture_width, texture_height)
-            final = scene_state(entry, right, texture_width, texture_height)
+            initial = final
+            final = scene_state(entry, right, texture_width, texture_height, animations)
             clip = style.get('clip') if isinstance(style.get('clip'), dict) else {}
             clip_width = number(clip.get('width'), -1)
             clip_height = number(clip.get('height'), -1)
@@ -539,21 +538,28 @@ def animation_values(entry, field, base, start, end, scale=False):
 
 
 def state_points(entry, key, base, start, end, dimension=False):
+    if key == 'alpha':
+        # GStreamer replaces a value when two control points share a time.
+        # Evaluate once at each boundary, including clipped fade endpoints.
+        times = {start, end}
+        for animation in entry.get('animations') or []:
+            if animation.get('type') == 'Fade':
+                for boundary in ('start', 'end'):
+                    times.add(clamp(number(animation.get(boundary)), start, end))
+        values = {0: 0, max(0, start - 0.0001): 0, end + 0.0001: 0}
+        for at in times:
+            values[at] = scene_state(entry, at, 1, 1)['alpha']
+        return sorted(values.items())
     points = [(0, base), (max(0, start - 0.0001), base), (start, base), (end, base)]
     for animation in entry.get('animations') or []:
         kind = str(animation.get('type') or '')
-        if key == 'alpha' and kind == 'Fade':
-            points.extend([(number(animation.get('start'), start), number(animation.get('from'), base)),
-                           (number(animation.get('end'), end), number(animation.get('to'), base))])
-        elif key in ('x', 'y') and kind == 'Move':
+        if key in ('x', 'y') and kind == 'Move':
             points.extend([(number(animation.get('start'), start), number((animation.get('from') or {}).get(key), base)),
                            (number(animation.get('end'), end), number((animation.get('to') or {}).get(key), base))])
         elif key in ('width', 'height') and kind == 'Scale':
             axis = 'x' if key == 'width' else 'y'
             points.extend([(number(animation.get('start'), start), base * number((animation.get('from') or {}).get(axis), 1)),
                            (number(animation.get('end'), end), base * number((animation.get('to') or {}).get(axis), 1))])
-    if key == 'alpha':
-        points.extend([(max(0, start - 0.0001), 0), (start, base), (end, base), (end + 0.0001, 0)])
     return sorted(points, key=lambda item: item[0])
 
 
