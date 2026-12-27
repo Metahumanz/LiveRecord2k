@@ -4,6 +4,7 @@
 // neither the original recording nor its JSONL/cache is modified.
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { resolveWindowsTestFfmpeg } = require('./windows-test-ffmpeg.cjs');
 const { LiveRecordService } = require('../src/server/app/service.cjs');
 const { readDanmakuEvents } = require('../src/server/danmaku/ass.cjs');
 const { buildSceneGraph, clipSceneGraph } = require('../src/server/danmaku/scene-graph.cjs');
@@ -18,9 +19,11 @@ async function main() {
     return pairs;
   }, []));
   if (!args.input || !args.danmaku || !args['output-dir']) throw new Error('需要 --input、--danmaku 和 --output-dir；可选 --duration 30/300/full、--style current/h5-card/bubble/minimal、--start、--ffmpeg、--cuda-report。');
+  const ffmpeg = process.platform === 'win32'
+    ? resolveWindowsTestFfmpeg(args.ffmpeg ?? process.env.FFMPEG_BIN)
+    : args.ffmpeg || require('ffmpeg-static');
   const directory = path.resolve(args['output-dir']);
   await fs.mkdir(directory, { recursive: true });
-  const ffmpeg = args.ffmpeg || require('ffmpeg-static');
   const media = await probeMediaFileInfo(ffmpeg, args.input, { readFrameClock: true });
   const startTime = Number(args.start || 0);
   const duration = args.duration === 'full' ? media.durationSec - startTime : Number(args.duration || 30);

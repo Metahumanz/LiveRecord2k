@@ -3,6 +3,7 @@
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { resolveWindowsTestFfmpeg } = require('./windows-test-ffmpeg.cjs');
 
 // Keep this list explicit. Shell globs have different ordering and escaping
 // rules on Windows and Linux, and they made it too easy to run hardware or
@@ -157,6 +158,7 @@ function runFile(file, timeoutMs) {
 async function runGroup(group) {
   const files = group === 'all' ? allFiles() : GROUPS[group];
   if (!files) throw new Error(`未知测试分组：${group}`);
+  if (process.platform === 'win32') process.env.FFMPEG_BIN = resolveWindowsTestFfmpeg();
   const options = group === 'all' ? { concurrency: 2, timeoutMs: 120_000 } : GROUP_OPTIONS[group];
   const results = [];
   let next = 0;
